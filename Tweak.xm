@@ -421,6 +421,34 @@ static UIImage *LSCaptureScreen(void) {
 
 #pragma mark - Passthrough overlay view (只有按钮吃触摸)
 
+
+// 注入探针：所有进程都能写的一条记录，用来确认 dylib 到底有没有被加载
+static void LSAppendLine(NSString *path, NSString *text) {
+    NSFileManager *manager = [NSFileManager defaultManager];
+    if (![manager fileExistsAtPath:path]) {
+        [text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding
+                    error:nil];
+        [manager setAttributes:@{NSFilePosixPermissions: @0644}
+                  ofItemAtPath:path error:nil];
+        return;
+    }
+    NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:path];
+    if (!handle) return;
+    @try {
+        [handle seekToEndOfFile];
+        [handle writeData:[text dataUsingEncoding:NSUTF8StringEncoding]];
+        [handle closeFile];
+    } @catch (__unused NSException *exception) {
+    }
+}
+
+static NSString *LSStampedLine(NSString *text) {
+    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+    formatter.dateFormat = @"MM-dd HH:mm:ss";
+    return [NSString stringWithFormat:@"[%@] %@\n",
+        [formatter stringFromDate:[NSDate date]], text];
+}
+
 @interface LSPassthroughView : UIView
 @end
 
@@ -1257,9 +1285,18 @@ static void LSOpenPanelRequested(CFNotificationCenterRef center,
 %ctor {
     @autoreleasepool {
         NSString *bundleID = [NSBundle mainBundle].bundleIdentifier;
+        if (![bundleID length]) bundleID = @"unknown";
+
+        // 探针：先写日志再判断，任何进程加载都会留下这一行
+        NSString *probe = LSStampedLine([NSString stringWithFormat:
+            @"dylib loaded into %@ (iOS %@)", bundleID,
+            [[UIDevice currentDevice] systemVersion]]);
+        LSAppendLine(@"/var/mobile/lastscreen-inject.log", probe);
+        LSLog(@"%@", [probe stringByTrimmingCharactersInSet:
+                      [NSCharacterSet whitespaceAndNewlineCharacterSet]]);
+
         if (![bundleID isEqualToString:@"com.apple.springboard"]) return;
 
-        LSLog(@"loaded in %@", bundleID);
         LSReloadPreferences();
         CFNotificationCenterAddObserver(
             CFNotificationCenterGetDarwinNotifyCenter(), NULL,
