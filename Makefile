@@ -14,7 +14,7 @@ include $(THEOS)/makefiles/common.mk
 TWEAK_NAME = LastScreen
 
 LastScreen_FILES = Tweak.xm
-LastScreen_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-unused-variable
+LastScreen_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-unused-variable -Wno-unused-function
 LastScreen_FRAMEWORKS = UIKit Foundation CoreGraphics QuartzCore
 
 ifeq ($(THEOS_PACKAGE_SCHEME),roothide)
