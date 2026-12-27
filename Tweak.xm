@@ -1,0 +1,998 @@
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
+#import <IOSurface/IOSurface.h>
+#import <objc/runtime.h>
+#import <dlfcn.h>
+#import <math.h>
+
+// LastScreen 回到刚才
+// SpringBoard only. While an app is in front, periodically remember a
+// downscaled copy of its last screen (local only). Tap the floating
+// button to see every app's last screen and jump straight back.
+// Private classes/functions are looked up by name and guarded; a changed
+// SpringBoard internal should at worst disable capture, never crash.
+
+static NSString * const kLSPreferencesDomain = @"com.zhangyu.lastscreen";
+static NSString * const kLSPreferencesPath =
+    @"/var/mobile/Library/Preferences/com.zhangyu.lastscreen.plist";
+static NSString * const kLSPreferencesNotification =
+    @"com.zhangyu.lastscreen/preferences.changed";
+static NSString * const kLSOpenPanelNotification =
+    @"com.zhangyu.lastscreen/openPanel";
+static NSString * const kLSDataDirectory = @"/var/mobile/Library/LastScreen";
+static NSString * const kLSDefaultExcluded =
+    @"com.alipay.iphoneclient,com.unionpay.chsp,"
+     "com.agilebits.onepassword-ios,com.8bit.bitwarden,"
+     "com.google.Authenticator,com.microsoft.Authenticator,"
+     "com.apple.Passbook,com.apple.Preferences,com.apple.camera,"
+     "com.apple.springboard";
+
+static BOOL gLSEnabled = YES;
+static BOOL gLSShowButton = YES;
+static BOOL gLSBlurThumbnails = NO;
+static NSTimeInterval gLSCaptureInterval = 4.0;
+static NSTimeInterval gLSRetentionHours = 24.0;
+static NSSet<NSString *> *gLSExcluded = nil;
+
+#pragma mark - Preferences
+
+// 优先走 cfprefsd，读不到再退回直接读 plist：
+// 设置 App 通过 cfprefsd 写盘有延迟，直接读文件常常读到空值，
+// 表现为开关关不掉、滑杆改了没反应。
+static id LSPrefValue(NSDictionary *filePrefs, NSString *key) {
+    CFPropertyListRef value = CFPreferencesCopyAppValue(
+        (__bridge CFStringRef)key, (__bridge CFStringRef)kLSPreferencesDomain);
+    if (value) return (__bridge_transfer id)value;
+    return filePrefs[key];
+}
+
+static NSSet<NSString *> *LSParseExcluded(NSString *text) {
+    NSMutableSet *set = [NSMutableSet set];
+    NSCharacterSet *separators =
+        [NSCharacterSet characterSetWithCharactersInString:@",;\n\r\t "];
+    for (NSString *part in [text componentsSeparatedByCharactersInSet:separators]) {
+        NSString *trimmed =
+            [part stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (trimmed.length) [set addObject:trimmed];
+    }
+    return [set copy];
+}
+
+static void LSReloadPreferences(void) {
+    NSDictionary *filePrefs =
+        [NSDictionary dictionaryWithContentsOfFile:kLSPreferencesPath];
+    if (![filePrefs isKindOfClass:[NSDictionary class]]) filePrefs = @{};
+
+    id enabled = LSPrefValue(filePrefs, @"enabled");
+    id showButton = LSPrefValue(filePrefs, @"showButton");
+    id blur = LSPrefValue(filePrefs, @"blurThumbnails");
+    id interval = LSPrefValue(filePrefs, @"captureInterval");
+    id retention = LSPrefValue(filePrefs, @"retentionHours");
+    id excluded = LSPrefValue(filePrefs, @"excludedBundleIDs");
+
+    gLSEnabled = [enabled isKindOfClass:[NSNumber class]] ? [enabled boolValue] : YES;
+    gLSShowButton =
+        [showButton isKindOfClass:[NSNumber class]] ? [showButton boolValue] : YES;
+    gLSBlurThumbnails = [blur isKindOfClass:[NSNumber class]] ? [blur boolValue] : NO;
+    gLSCaptureInterval = [interval isKindOfClass:[NSNumber class]]
+        ? MIN(MAX([interval doubleValue], 2.0), 15.0) : 4.0;
+    gLSRetentionHours = [retention isKindOfClass:[NSNumber class]]
+        ? MIN(MAX([retention doubleValue], 1.0), 72.0) : 24.0;
+    gLSExcluded = LSParseExcluded(
+        [excluded isKindOfClass:[NSString class]] && [excluded length]
+            ? excluded : kLSDefaultExcluded);
+}
+
+#pragma mark - Small runtime helpers
+
+static id LSCallObject(id target, NSString *selectorName, id argument) {
+    if (!target) return nil;
+    SEL selector = NSSelectorFromString(selectorName);
+    if (![target respondsToSelector:selector]) return nil;
+    @try {
+        return ((id (*)(id, SEL, id))[target methodForSelector:selector])(
+            target, selector, argument);
+    } @catch (__unused NSException *exception) {
+        return nil;
+    }
+}
+
+static BOOL LSBoolValue(id object, NSString *selectorName, BOOL fallback) {
+    if (!object) return fallback;
+    SEL selector = NSSelectorFromString(selectorName);
+    if (![object respondsToSelector:selector]) return fallback;
+    @try {
+        BOOL (*imp)(id, SEL) =
+            (BOOL (*)(id, SEL))[object methodForSelector:selector];
+        return imp(object, selector);
+    } @catch (__unused NSException *exception) {
+        return fallback;
+    }
+}
+
+static id LSSharedInstance(NSString *className) {
+    Class cls = NSClassFromString(className);
+    if (!cls) return nil;
+    SEL selector = NSSelectorFromString(@"sharedInstance");
+    if (![cls respondsToSelector:selector]) return nil;
+    @try {
+        return ((id (*)(id, SEL))[cls methodForSelector:selector])(cls, selector);
+    } @catch (__unused NSException *exception) {
+        return nil;
+    }
+}
+
+static UIWindowScene *LSKeyWindowScene(void) {
+    @try {
+        UIWindowScene *scene =
+            [UIApplication sharedApplication].keyWindow.windowScene;
+        if (scene) return scene;
+        for (UIScene *candidate in
+             [UIApplication sharedApplication].connectedScenes) {
+            if ([candidate isKindOfClass:[UIWindowScene class]]) {
+                return (UIWindowScene *)candidate;
+            }
+        }
+    } @catch (__unused NSException *exception) {
+    }
+    return nil;
+}
+
+#pragma mark - Storage helpers
+
+static NSString *LSEntriesPath(void) {
+    return [kLSDataDirectory stringByAppendingPathComponent:@"entries.plist"];
+}
+
+static void LSEnsureDataDirectory(void) {
+    [[NSFileManager defaultManager]
+        createDirectoryAtPath:kLSDataDirectory
+        withIntermediateDirectories:YES
+        attributes:nil
+        error:nil];
+}
+
+static NSString *LSSafeFileName(NSString *bundleID) {
+    NSMutableString *name = [NSMutableString string];
+    for (NSUInteger i = 0; i < bundleID.length; i++) {
+        unichar c = [bundleID characterAtIndex:i];
+        BOOL ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
+        [name appendFormat:@"%C", ok ? c : (unichar)'_'];
+    }
+    return [name stringByAppendingString:@".jpg"];
+}
+
+static NSString *LSRelativeTime(NSTimeInterval timestamp) {
+    NSTimeInterval delta = [[NSDate date] timeIntervalSince1970] - timestamp;
+    if (delta < 60) return @"刚刚";
+    if (delta < 3600) return [NSString stringWithFormat:@"%d 分钟前",
+                              (int)(delta / 60)];
+    if (delta < 86400) return [NSString stringWithFormat:@"%d 小时前",
+                               (int)(delta / 3600)];
+    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+    formatter.dateFormat = @"M月d日 HH:mm";
+    return [formatter stringFromDate:
+        [NSDate dateWithTimeIntervalSince1970:timestamp]];
+}
+
+static UIImage *LSDownscaledImage(UIImage *image, CGFloat targetWidth) {
+    if (!image || image.size.width <= 0) return nil;
+    CGFloat scale = targetWidth / (image.size.width * image.scale);
+    if (scale >= 1.0) return image;
+    CGSize size = CGSizeMake(targetWidth,
+        image.size.height * image.scale * scale);
+    if (size.width < 1.0 || size.height < 1.0) return nil;
+    UIGraphicsImageRendererFormat *format =
+        [UIGraphicsImageRendererFormat defaultFormat];
+    format.scale = 1.0;
+    format.opaque = YES;
+    return [[[UIGraphicsImageRenderer alloc] initWithSize:size format:format]
+        imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+            [image drawInRect:CGRectMake(0, 0, size.width, size.height)];
+        }];
+}
+
+static UIImage *LSPixelatedImage(UIImage *image) {
+    if (!image) return nil;
+    UIImage *tiny = LSDownscaledImage(image, 24.0);
+    if (!tiny) return image;
+    CGSize size = image.size;
+    UIGraphicsImageRendererFormat *format =
+        [UIGraphicsImageRendererFormat defaultFormat];
+    format.scale = 1.0;
+    format.opaque = YES;
+    return [[[UIGraphicsImageRenderer alloc] initWithSize:size format:format]
+        imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+            CGContextSetInterpolationQuality(ctx.CGContext,
+                                             kCGInterpolationNone);
+            [tiny drawInRect:CGRectMake(0, 0, size.width, size.height)];
+        }];
+}
+
+#pragma mark - Screen capture
+
+// 判断画面是不是全黑（银行 / 视频 DRM 页面系统会给纯黑画面），
+// 全黑就当这一帧没拿到，不要覆盖掉之前那张好画面。
+static BOOL LSImageIsBlank(UIImage *image) {
+    CGImageRef cgImage = image.CGImage;
+    if (!cgImage) return YES;
+    if (CGImageGetWidth(cgImage) < 2 || CGImageGetHeight(cgImage) < 2) return YES;
+    uint32_t pixels[8 * 8] = {0};
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    if (!space) return NO;
+    CGContextRef context = CGBitmapContextCreate(
+        pixels, 8, 8, 8, 8 * 4, space,
+        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(space);
+    if (!context) return NO;
+    CGContextSetInterpolationQuality(context, kCGInterpolationLow);
+    @try {
+        CGContextDrawImage(context, CGRectMake(0, 0, 8, 8), cgImage);
+    } @catch (__unused NSException *exception) {
+    }
+    CGContextRelease(context);
+    uint64_t total = 0;
+    for (int i = 0; i < 8 * 8; i++) total += (pixels[i] & 0xFFFFFFu);
+    return total < (uint64_t)(8 * 8 * 6); // 平均亮度低于 6/255 视为黑屏
+}
+
+// 方案 1：私有 UIKit 函数 _UICreateScreenUIImage()（运行时解析）
+static UIImage *LSCaptureViaUIKit(void) {
+    typedef UIImage *(*LSCreateScreenImageFunc)(void);
+    static LSCreateScreenImageFunc function;
+    static int looked = 0;
+    if (!looked) {
+        looked = 1;
+        function = (LSCreateScreenImageFunc)dlsym(RTLD_DEFAULT,
+                                                 "_UICreateScreenUIImage");
+    }
+    if (!function) return nil;
+    UIImage *image = nil;
+    @try {
+        image = function();
+    } @catch (__unused NSException *exception) {
+        image = nil;
+    }
+    return image;
+}
+
+// 方案 2：让渲染服务器把当前显示内容画进 IOSurface，
+// 供 _UICreateScreenUIImage 在新系统被改名或返回空时兜底。
+static UIImage *LSCaptureViaRenderServer(void) {
+    typedef int (*LSRenderDisplayFunc)(unsigned int, CFStringRef, IOSurfaceRef,
+                                       int, int);
+    typedef CGImageRef (*LSCreateImageFunc)(IOSurfaceRef, CFDictionaryRef, int);
+    static LSRenderDisplayFunc renderDisplay;
+    static LSCreateImageFunc createImage;
+    static int looked = 0;
+    if (!looked) {
+        looked = 1;
+        renderDisplay = (LSRenderDisplayFunc)dlsym(RTLD_DEFAULT,
+                                                   "CARenderServerRenderDisplay");
+        createImage = (LSCreateImageFunc)dlsym(RTLD_DEFAULT,
+                                               "CGImageCreateWithIOSurface");
+    }
+    if (!renderDisplay || !createImage) return nil;
+
+    CGSize points = [UIScreen mainScreen].bounds.size;
+    CGFloat screenScale = [UIScreen mainScreen].scale;
+    if (screenScale <= 0) screenScale = 2.0;
+    size_t width = (size_t)llround(points.width * screenScale);
+    size_t height = (size_t)llround(points.height * screenScale);
+    if (width < 2 || height < 2 || width > 8192 || height > 8192) return nil;
+
+    IOSurfaceRef surface = NULL;
+    CGImageRef cgImage = NULL;
+    UIImage *image = nil;
+    @try {
+        NSDictionary *properties = @{
+            (__bridge NSString *)kIOSurfaceWidth: @(width),
+            (__bridge NSString *)kIOSurfaceHeight: @(height),
+            (__bridge NSString *)kIOSurfaceBytesPerElement: @(4),
+            (__bridge NSString *)kIOSurfaceBytesPerRow: @(width * 4),
+            (__bridge NSString *)kIOSurfaceAllocSize: @(width * height * 4),
+            (__bridge NSString *)kIOSurfacePixelFormat: @(0x42475241), // 'BGRA'
+        };
+        surface = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
+        if (surface) {
+            renderDisplay(0, CFSTR("LCD"), surface, 0, 0);
+            cgImage = createImage(surface, NULL, 1);
+            if (cgImage) {
+                image = [UIImage imageWithCGImage:cgImage
+                                            scale:screenScale
+                                      orientation:UIImageOrientationUp];
+            }
+        }
+    } @catch (__unused NSException *exception) {
+        image = nil;
+    }
+    if (cgImage) CGImageRelease(cgImage);
+    if (surface) CFRelease(surface);
+    return image;
+}
+
+static UIImage *LSCaptureScreen(void) {
+    UIImage *image = LSCaptureViaUIKit();
+    if (image && !LSImageIsBlank(image)) return image;
+    UIImage *fallback = LSCaptureViaRenderServer();
+    if (fallback && !LSImageIsBlank(fallback)) return fallback;
+    return nil;
+}
+
+#pragma mark - Passthrough window (only the floating button takes touches)
+
+@interface LSPassthroughWindow : UIWindow
+@property (nonatomic, weak) UIView *targetView;
+@end
+
+@implementation LSPassthroughWindow
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (!self.targetView || self.targetView.hidden) return nil;
+    CGPoint local = [self convertPoint:point toView:self.targetView];
+    if ([self.targetView pointInside:local withEvent:event]) {
+        return [self.targetView hitTest:local withEvent:event];
+    }
+    return nil;
+}
+@end
+
+#pragma mark - Manager
+
+@interface LSManager : NSObject
++ (instancetype)sharedManager;
+- (void)start;
+- (void)applyPreferences;
+- (void)openPanel;
+@end
+
+@interface LSManager ()
+@property (nonatomic, strong) NSTimer *timer;
+@property (nonatomic, strong) LSPassthroughWindow *buttonWindow;
+@property (nonatomic, strong) UIButton *floatingButton;
+@property (nonatomic, strong) UIWindow *panelWindow;
+@property (nonatomic, strong) UIScrollView *panelScrollView;
+@property (nonatomic, strong) UIView *panelGridView;
+@property (nonatomic, strong) UILabel *panelEmptyLabel;
+@property (nonatomic, strong) NSMutableDictionary *entries;
+@property (nonatomic, strong) NSMutableDictionary *lastHashes;
+@property (nonatomic, strong) NSArray *panelEntries;
+@property (nonatomic, assign) NSTimeInterval lastCaptureAt;
+@property (nonatomic, assign) BOOL panelOpen;
+@property (nonatomic, assign) BOOL capturing;
+@property (nonatomic, copy) NSString *pendingBundleID;
+@property (nonatomic, copy) NSString *pendingName;
+@property (nonatomic, assign) NSUInteger tickCount;
+@end
+
+@implementation LSManager
+
++ (instancetype)sharedManager {
+    static LSManager *manager;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ manager = [[LSManager alloc] init]; });
+    return manager;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _entries = [NSMutableDictionary dictionary];
+        _lastHashes = [NSMutableDictionary dictionary];
+        _panelEntries = @[];
+    }
+    return self;
+}
+
+- (void)start {
+    LSEnsureDataDirectory();
+    [self loadEntries];
+    [self cleanupExpiredEntries];
+    [self ensureButtonWindow];
+    [self applyPreferences];
+    [self.timer invalidate];
+    self.timer = [NSTimer scheduledTimerWithTimeInterval:1.0
+                                                  target:self
+                                                selector:@selector(tick)
+                                                userInfo:nil
+                                                 repeats:YES];
+}
+
+#pragma mark Entries storage
+
+- (void)loadEntries {
+    NSDictionary *saved =
+        [NSDictionary dictionaryWithContentsOfFile:LSEntriesPath()];
+    [self.entries removeAllObjects];
+    if (![saved isKindOfClass:[NSDictionary class]]) return;
+    for (NSString *bundleID in saved) {
+        NSDictionary *entry = saved[bundleID];
+        if ([entry isKindOfClass:[NSDictionary class]] &&
+            [entry[@"file"] isKindOfClass:[NSString class]]) {
+            self.entries[bundleID] = [entry mutableCopy];
+        }
+    }
+}
+
+- (void)saveEntries {
+    LSEnsureDataDirectory();
+    [self.entries writeToFile:LSEntriesPath() atomically:YES];
+}
+
+- (void)cleanupExpiredEntries {
+    NSTimeInterval cutoff = [[NSDate date] timeIntervalSince1970] -
+                            gLSRetentionHours * 3600.0;
+    NSMutableArray *expired = [NSMutableArray array];
+    for (NSString *bundleID in self.entries) {
+        NSNumber *timestamp = self.entries[bundleID][@"timestamp"];
+        if (!timestamp || timestamp.doubleValue < cutoff) {
+            [expired addObject:bundleID];
+        }
+    }
+    if (!expired.count) return;
+    for (NSString *bundleID in expired) {
+        [self deleteEntryForBundleID:bundleID save:NO];
+    }
+    [self saveEntries];
+}
+
+- (void)deleteEntryForBundleID:(NSString *)bundleID save:(BOOL)save {
+    NSDictionary *entry = self.entries[bundleID];
+    NSString *file = entry[@"file"];
+    if ([file isKindOfClass:[NSString class]]) {
+        [[NSFileManager defaultManager]
+            removeItemAtPath:[kLSDataDirectory
+                                 stringByAppendingPathComponent:file]
+                       error:nil];
+    }
+    [self.entries removeObjectForKey:bundleID];
+    [self.lastHashes removeObjectForKey:bundleID];
+    if (save) [self saveEntries];
+}
+
+- (NSArray *)sortedEntries {
+    NSMutableArray *list = [NSMutableArray array];
+    for (NSString *bundleID in self.entries) {
+        NSMutableDictionary *entry = [self.entries[bundleID] mutableCopy];
+        entry[@"bundleID"] = bundleID;
+        [list addObject:entry];
+    }
+    [list sortUsingComparator:^NSComparisonResult(NSDictionary *a,
+                                                  NSDictionary *b) {
+        return [b[@"timestamp"] compare:a[@"timestamp"]];
+    }];
+    return [list copy];
+}
+
+#pragma mark Frontmost app / device state
+
+- (NSString *)appDisplayName:(NSString *)bundleID {
+    Class proxyClass = NSClassFromString(@"LSApplicationProxy");
+    id proxy = LSCallObject(proxyClass, @"applicationProxyForIdentifier:",
+                            bundleID);
+    NSString *name = nil;
+    @try {
+        name = [proxy valueForKey:@"localizedName"];
+    } @catch (__unused NSException *exception) {
+        name = nil;
+    }
+    return [name isKindOfClass:[NSString class]] && [name length]
+        ? name : bundleID;
+}
+
+// 三条路依次试：UIApplication 私有属性 → SpringBoardServices 的两个 C 函数
+- (NSString *)frontmostBundleID {
+    @try {
+        UIApplication *application = [UIApplication sharedApplication];
+        SEL selector = NSSelectorFromString(@"_accessibilityFrontMostApplication");
+        if ([application respondsToSelector:selector]) {
+            id front = ((id (*)(id, SEL))[application methodForSelector:selector])(
+                application, selector);
+            if (front) {
+                NSString *bundleID = nil;
+                @try {
+                    bundleID = [front valueForKey:@"bundleIdentifier"];
+                } @catch (__unused NSException *exception) {
+                    bundleID = nil;
+                }
+                if ([bundleID isKindOfClass:[NSString class]] &&
+                    [bundleID length]) {
+                    return bundleID;
+                }
+            }
+        }
+    } @catch (__unused NSException *exception) {
+    }
+
+    void *symbol = dlsym(RTLD_DEFAULT, "SBFrontmostApplicationDisplayIdentifier");
+    if (symbol) {
+        @try {
+            CFStringRef value = ((CFStringRef (*)(void))symbol)();
+            if (value) {
+                NSString *bundleID = [(__bridge NSString *)value copy];
+                if ([bundleID length]) return bundleID;
+            }
+        } @catch (__unused NSException *exception) {
+        }
+    }
+
+    symbol = dlsym(RTLD_DEFAULT, "SBSCopyFrontmostApplicationDisplayIdentifier");
+    if (symbol) {
+        @try {
+            CFStringRef value = ((CFStringRef (*)(void))symbol)();
+            if (value) {
+                NSString *bundleID = (__bridge_transfer NSString *)value;
+                if ([bundleID length]) return bundleID;
+            }
+        } @catch (__unused NSException *exception) {
+        }
+    }
+    return nil;
+}
+
+- (BOOL)isLocked {
+    id manager = LSSharedInstance(@"SBLockScreenManager");
+    if (LSBoolValue(manager, @"isUILocked", NO)) return YES;
+    return LSBoolValue(manager, @"isLockScreenActive", NO);
+}
+
+- (BOOL)isScreenOn {
+    id controller = LSSharedInstance(@"SBBacklightController");
+    return LSBoolValue(controller, @"screenIsOn", YES);
+}
+
+#pragma mark Capture
+
+- (void)tick {
+    // 通知路径是实时的，这里每 3 秒再兜底同步一次偏好
+    self.tickCount += 1;
+    if (self.tickCount % 3 == 0) [self applyPreferences];
+    if (!gLSEnabled || self.panelOpen || self.capturing) return;
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    if (now - self.lastCaptureAt < gLSCaptureInterval) return;
+    self.lastCaptureAt = now;
+    [self captureCurrentScreen];
+}
+
+- (void)captureCurrentScreen {
+    if ([self isLocked] || ![self isScreenOn]) return;
+    NSString *bundleID = [self frontmostBundleID];
+    if (!bundleID || [bundleID isEqualToString:@"com.apple.springboard"]) return;
+    if ([gLSExcluded containsObject:bundleID]) return;
+
+    self.capturing = YES;
+    self.pendingBundleID = bundleID;
+    self.pendingName = [self appDisplayName:bundleID];
+
+    // 先藏按钮，等一帧再截，否则按钮会出现在缩略图里
+    if (self.buttonWindow) self.buttonWindow.hidden = YES;
+    [CATransaction flush];
+    [NSObject cancelPreviousPerformRequestsWithTarget:self
+                                             selector:@selector(performCapture)
+                                               object:nil];
+    [self performSelector:@selector(performCapture)
+               withObject:nil
+               afterDelay:0.08];
+}
+
+- (void)performCapture {
+    NSString *bundleID = self.pendingBundleID;
+    NSString *name = self.pendingName;
+    self.pendingBundleID = nil;
+    self.pendingName = nil;
+    self.capturing = NO;
+
+    UIImage *screenshot = LSCaptureScreen();
+    [self applyPreferences]; // 把按钮显隐恢复正确
+
+    if (!bundleID || !screenshot) return;
+    if ([bundleID isEqualToString:@"com.apple.springboard"]) return;
+    if ([gLSExcluded containsObject:bundleID]) return;
+
+    UIImage *thumbnail = LSDownscaledImage(screenshot, 360.0);
+    if (!thumbnail) return;
+    NSData *jpeg = UIImageJPEGRepresentation(thumbnail, 0.6);
+    if (!jpeg.length) return;
+
+    NSNumber *hash = @([jpeg hash]);
+    if ([self.lastHashes[bundleID] isEqual:hash] && self.entries[bundleID]) {
+        return; // 画面没变，保留旧时间戳
+    }
+    self.lastHashes[bundleID] = hash;
+
+    LSEnsureDataDirectory();
+    NSString *file = LSSafeFileName(bundleID);
+    NSString *path = [kLSDataDirectory stringByAppendingPathComponent:file];
+    if (![jpeg writeToFile:path atomically:YES]) return;
+    self.entries[bundleID] = [@{
+        @"name": [name length] ? name : bundleID,
+        @"file": file,
+        @"timestamp": @([[NSDate date] timeIntervalSince1970]),
+    } mutableCopy];
+    [self cleanupExpiredEntries];
+    [self saveEntries];
+}
+
+#pragma mark Floating button
+
+- (void)ensureButtonWindow {
+    if (self.buttonWindow) return;
+    CGRect bounds = [UIScreen mainScreen].bounds;
+    UIWindowScene *scene = LSKeyWindowScene();
+    LSPassthroughWindow *window = scene
+        ? [[LSPassthroughWindow alloc] initWithWindowScene:scene]
+        : [[LSPassthroughWindow alloc] initWithFrame:bounds];
+    window.frame = bounds;
+    window.windowLevel = UIWindowLevelStatusBar + 10.0;
+    window.backgroundColor = [UIColor clearColor];
+    window.hidden = NO;
+
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+    button.frame = CGRectMake(0, 0, 48, 48);
+    button.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.55];
+    button.layer.cornerRadius = 24.0;
+    button.layer.borderWidth = 1.0;
+    button.layer.borderColor =
+        [[UIColor whiteColor] colorWithAlphaComponent:0.35].CGColor;
+    UIImage *icon = [UIImage systemImageNamed:@"clock.arrow.circlepath"];
+    if (icon) {
+        [button setImage:icon forState:UIControlStateNormal];
+        button.tintColor = [UIColor whiteColor];
+    } else {
+        [button setTitle:@"↩" forState:UIControlStateNormal];
+        [button setTitleColor:[UIColor whiteColor]
+                     forState:UIControlStateNormal];
+    }
+    button.center = [self savedButtonCenter];
+    [button addTarget:self
+               action:@selector(floatingButtonTapped:)
+     forControlEvents:UIControlEventTouchUpInside];
+    UIPanGestureRecognizer *pan =
+        [[UIPanGestureRecognizer alloc] initWithTarget:self
+                                                action:@selector(floatingButtonPanned:)];
+    [button addGestureRecognizer:pan];
+    [window addSubview:button];
+    window.targetView = button;
+    self.buttonWindow = window;
+    self.floatingButton = button;
+}
+
+- (CGPoint)savedButtonCenter {
+    CGRect bounds = [UIScreen mainScreen].bounds;
+    NSDictionary *saved = [NSDictionary dictionaryWithContentsOfFile:
+        [kLSDataDirectory stringByAppendingPathComponent:@"button.plist"]];
+    NSNumber *x = saved[@"x"];
+    NSNumber *y = saved[@"y"];
+    if (x && y) {
+        return CGPointMake(MIN(MAX([x doubleValue], 28.0),
+                               CGRectGetWidth(bounds) - 28.0),
+                           MIN(MAX([y doubleValue], 70.0),
+                               CGRectGetHeight(bounds) - 50.0));
+    }
+    return CGPointMake(CGRectGetWidth(bounds) - 34.0,
+                       CGRectGetHeight(bounds) * 0.62);
+}
+
+- (void)saveButtonCenter {
+    LSEnsureDataDirectory();
+    NSDictionary *saved = @{
+        @"x": @(self.floatingButton.center.x),
+        @"y": @(self.floatingButton.center.y),
+    };
+    [saved writeToFile:[kLSDataDirectory
+                           stringByAppendingPathComponent:@"button.plist"]
+            atomically:YES];
+}
+
+- (void)floatingButtonTapped:(UIButton *)sender {
+    [self openPanel];
+}
+
+- (void)floatingButtonPanned:(UIPanGestureRecognizer *)pan {
+    CGPoint translation = [pan translationInView:self.buttonWindow];
+    CGPoint center = self.floatingButton.center;
+    center.x += translation.x;
+    center.y += translation.y;
+    CGRect bounds = [UIScreen mainScreen].bounds;
+    center.x = MIN(MAX(center.x, 28.0), CGRectGetWidth(bounds) - 28.0);
+    center.y = MIN(MAX(center.y, 70.0), CGRectGetHeight(bounds) - 50.0);
+    self.floatingButton.center = center;
+    [pan setTranslation:CGPointZero inView:self.buttonWindow];
+    if (pan.state == UIGestureRecognizerStateEnded ||
+        pan.state == UIGestureRecognizerStateCancelled) {
+        // 松手自动贴边，少挡住内容
+        CGFloat targetX = center.x < CGRectGetWidth(bounds) / 2.0
+            ? 34.0 : CGRectGetWidth(bounds) - 34.0;
+        [UIView animateWithDuration:0.2 animations:^{
+            CGPoint snapped = self.floatingButton.center;
+            snapped.x = targetX;
+            self.floatingButton.center = snapped;
+        } completion:^(__unused BOOL finished) {
+            [self saveButtonCenter];
+        }];
+    }
+}
+
+#pragma mark Panel
+
+- (void)openPanel {
+    if (!gLSEnabled || self.panelOpen) return;
+    [self loadEntries];
+    [self cleanupExpiredEntries];
+    self.panelOpen = YES;
+    if (self.buttonWindow) self.buttonWindow.hidden = YES;
+
+    CGRect bounds = [UIScreen mainScreen].bounds;
+    UIWindowScene *scene = LSKeyWindowScene();
+    UIWindow *window = scene
+        ? [[UIWindow alloc] initWithWindowScene:scene]
+        : [[UIWindow alloc] initWithFrame:bounds];
+    window.frame = bounds;
+    window.windowLevel = UIWindowLevelStatusBar + 20.0;
+    window.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.45];
+    window.hidden = NO;
+
+    UITapGestureRecognizer *backgroundTap =
+        [[UITapGestureRecognizer alloc] initWithTarget:self
+                                                action:@selector(backgroundTapped:)];
+    [window addGestureRecognizer:backgroundTap];
+
+    CGFloat cardMargin = 16.0;
+    CGFloat cardTop = 70.0;
+    CGFloat cardHeight = CGRectGetHeight(bounds) - cardTop - 40.0;
+    UIView *card = [[UIView alloc] initWithFrame:CGRectMake(
+        cardMargin, cardTop,
+        CGRectGetWidth(bounds) - cardMargin * 2.0, cardHeight)];
+    card.backgroundColor = [UIColor systemBackgroundColor];
+    card.layer.cornerRadius = 24.0;
+    card.clipsToBounds = YES;
+    [window addSubview:card];
+
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(
+        20, 16, CGRectGetWidth(card.bounds) - 160, 30)];
+    title.text = @"回到刚才";
+    title.font = [UIFont boldSystemFontOfSize:22];
+    title.textColor = [UIColor labelColor];
+    [card addSubview:title];
+
+    UIButton *clearButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    clearButton.frame = CGRectMake(CGRectGetWidth(card.bounds) - 128, 14, 64, 34);
+    [clearButton setTitle:@"清空" forState:UIControlStateNormal];
+    [clearButton addTarget:self
+                    action:@selector(clearAllTapped:)
+          forControlEvents:UIControlEventTouchUpInside];
+    [card addSubview:clearButton];
+
+    UIButton *closeButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    closeButton.frame = CGRectMake(CGRectGetWidth(card.bounds) - 56, 14, 44, 34);
+    [closeButton setTitle:@"✕" forState:UIControlStateNormal];
+    closeButton.titleLabel.font = [UIFont systemFontOfSize:18];
+    [closeButton addTarget:self
+                    action:@selector(closePanel)
+          forControlEvents:UIControlEventTouchUpInside];
+    [card addSubview:closeButton];
+
+    UILabel *hint = [[UILabel alloc] initWithFrame:CGRectMake(
+        20, 48, CGRectGetWidth(card.bounds) - 40, 20)];
+    hint.text = @"点图回到那个 App · 长按删除 · 截图只存本机";
+    hint.font = [UIFont systemFontOfSize:12];
+    hint.textColor = [UIColor secondaryLabelColor];
+    [card addSubview:hint];
+
+    UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:CGRectMake(
+        0, 76, CGRectGetWidth(card.bounds),
+        CGRectGetHeight(card.bounds) - 76)];
+    scroll.alwaysBounceVertical = YES;
+    [card addSubview:scroll];
+    self.panelScrollView = scroll;
+
+    UIView *grid = [[UIView alloc] initWithFrame:scroll.bounds];
+    [scroll addSubview:grid];
+    self.panelGridView = grid;
+
+    UILabel *empty = [[UILabel alloc] initWithFrame:CGRectMake(
+        24, 60, CGRectGetWidth(card.bounds) - 48, 80)];
+    empty.text = @"还没有记录。\n打开任意 App 用几秒，再回来点这里。";
+    empty.numberOfLines = 0;
+    empty.textAlignment = NSTextAlignmentCenter;
+    empty.textColor = [UIColor secondaryLabelColor];
+    empty.font = [UIFont systemFontOfSize:15];
+    [scroll addSubview:empty];
+    self.panelEmptyLabel = empty;
+
+    self.panelWindow = window;
+    [self rebuildPanelGrid];
+
+    card.alpha = 0.0;
+    card.transform = CGAffineTransformMakeScale(0.96, 0.96);
+    [UIView animateWithDuration:0.22 animations:^{
+        card.alpha = 1.0;
+        card.transform = CGAffineTransformIdentity;
+    }];
+}
+
+- (void)backgroundTapped:(UITapGestureRecognizer *)gesture {
+    CGPoint point = [gesture locationInView:self.panelWindow];
+    for (UIView *subview in self.panelWindow.subviews) {
+        if (CGRectContainsPoint(subview.frame, point)) return; // 点在卡片里，忽略
+    }
+    [self closePanel];
+}
+
+- (void)rebuildPanelGrid {
+    for (UIView *subview in [self.panelGridView.subviews copy]) {
+        [subview removeFromSuperview];
+    }
+    self.panelEntries = [self sortedEntries];
+    self.panelEmptyLabel.hidden = self.panelEntries.count > 0;
+
+    CGFloat width = CGRectGetWidth(self.panelScrollView.bounds);
+    CGFloat padding = 16.0;
+    CGFloat spacing = 14.0;
+    CGFloat cellWidth = (width - padding * 2.0 - spacing) / 2.0;
+    CGFloat imageHeight = cellWidth * 1.55;
+    CGFloat cellHeight = imageHeight + 44.0;
+
+    for (NSUInteger i = 0; i < self.panelEntries.count; i++) {
+        NSDictionary *entry = self.panelEntries[i];
+        NSUInteger column = i % 2;
+        NSUInteger row = i / 2;
+        CGFloat x = padding + column * (cellWidth + spacing);
+        CGFloat y = padding + row * (cellHeight + spacing);
+        UIView *cell = [[UIView alloc] initWithFrame:CGRectMake(
+            x, y, cellWidth, cellHeight)];
+        cell.tag = (NSInteger)i;
+
+        UIImageView *imageView = [[UIImageView alloc] initWithFrame:CGRectMake(
+            0, 0, cellWidth, imageHeight)];
+        imageView.contentMode = UIViewContentModeScaleAspectFill;
+        imageView.clipsToBounds = YES;
+        imageView.layer.cornerRadius = 14.0;
+        imageView.backgroundColor = [UIColor secondarySystemBackgroundColor];
+        NSString *path = [kLSDataDirectory
+            stringByAppendingPathComponent:entry[@"file"]];
+        UIImage *image = [UIImage imageWithContentsOfFile:path];
+        imageView.image = gLSBlurThumbnails ? LSPixelatedImage(image) : image;
+        [cell addSubview:imageView];
+
+        UIButton *tapButton = [UIButton buttonWithType:UIButtonTypeCustom];
+        tapButton.frame = imageView.frame;
+        tapButton.tag = (NSInteger)i;
+        [tapButton addTarget:self
+                      action:@selector(entryTapped:)
+            forControlEvents:UIControlEventTouchUpInside];
+        [cell addSubview:tapButton];
+
+        UILabel *nameLabel = [[UILabel alloc] initWithFrame:CGRectMake(
+            2, imageHeight + 6, cellWidth - 4, 18)];
+        nameLabel.text = entry[@"name"] ?: entry[@"bundleID"];
+        nameLabel.font = [UIFont boldSystemFontOfSize:13];
+        nameLabel.textColor = [UIColor labelColor];
+        nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        [cell addSubview:nameLabel];
+
+        UILabel *timeLabel = [[UILabel alloc] initWithFrame:CGRectMake(
+            2, imageHeight + 24, cellWidth - 4, 16)];
+        timeLabel.text = LSRelativeTime([entry[@"timestamp"] doubleValue]);
+        timeLabel.font = [UIFont systemFontOfSize:11];
+        timeLabel.textColor = [UIColor secondaryLabelColor];
+        [cell addSubview:timeLabel];
+
+        UILongPressGestureRecognizer *longPress =
+            [[UILongPressGestureRecognizer alloc]
+                initWithTarget:self
+                        action:@selector(entryLongPressed:)];
+        [cell addGestureRecognizer:longPress];
+        [self.panelGridView addSubview:cell];
+    }
+
+    NSUInteger rows = (self.panelEntries.count + 1) / 2;
+    CGFloat contentHeight = padding * 2.0 +
+        (rows ? rows * cellHeight + (rows - 1) * spacing : 0);
+    self.panelGridView.frame = CGRectMake(0, 0, width, contentHeight);
+    self.panelScrollView.contentSize = CGSizeMake(width, contentHeight);
+}
+
+- (void)entryTapped:(UIButton *)sender {
+    if (sender.tag < 0 ||
+        (NSUInteger)sender.tag >= self.panelEntries.count) return;
+    NSString *bundleID = self.panelEntries[sender.tag][@"bundleID"];
+    [self closePanel];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.18 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        Class workspaceClass = NSClassFromString(@"LSApplicationWorkspace");
+        id workspace = LSCallObject(workspaceClass, @"defaultWorkspace", nil);
+        LSCallObject(workspace, @"openApplicationWithBundleID:", bundleID);
+    });
+}
+
+- (void)entryLongPressed:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateBegan) return;
+    NSInteger index = gesture.view.tag;
+    if (index < 0 || (NSUInteger)index >= self.panelEntries.count) return;
+    NSString *bundleID = self.panelEntries[index][@"bundleID"];
+    [self deleteEntryForBundleID:bundleID save:YES];
+    UIImpactFeedbackGenerator *feedback =
+        [[UIImpactFeedbackGenerator alloc]
+            initWithStyle:UIImpactFeedbackStyleMedium];
+    [feedback impactOccurred];
+    [self rebuildPanelGrid];
+}
+
+- (void)clearAllTapped:(UIButton *)sender {
+    for (NSString *bundleID in [self.entries.allKeys copy]) {
+        [self deleteEntryForBundleID:bundleID save:NO];
+    }
+    [self saveEntries];
+    [self rebuildPanelGrid];
+}
+
+- (void)closePanel {
+    if (!self.panelOpen) return;
+    self.panelOpen = NO;
+    self.panelWindow.hidden = YES;
+    self.panelWindow = nil;
+    self.panelScrollView = nil;
+    self.panelGridView = nil;
+    self.panelEmptyLabel = nil;
+    self.panelEntries = @[];
+    [self applyPreferences];
+}
+
+#pragma mark Preferences
+
+- (void)applyPreferences {
+    LSReloadPreferences();
+    [self ensureButtonWindow];
+    self.buttonWindow.hidden =
+        !gLSEnabled || !gLSShowButton || self.panelOpen || self.capturing;
+    if (!gLSEnabled && self.panelOpen) [self closePanel];
+}
+
+@end
+
+static void LSPreferencesChanged(CFNotificationCenterRef center,
+                                 void *observer,
+                                 CFStringRef name,
+                                 const void *object,
+                                 CFDictionaryRef userInfo) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[LSManager sharedManager] applyPreferences];
+    });
+}
+
+static void LSOpenPanelRequested(CFNotificationCenterRef center,
+                                 void *observer,
+                                 CFStringRef name,
+                                 const void *object,
+                                 CFDictionaryRef userInfo) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[LSManager sharedManager] openPanel];
+    });
+}
+
+%ctor {
+    @autoreleasepool {
+        NSString *bundleID = [NSBundle mainBundle].bundleIdentifier;
+        if (![bundleID isEqualToString:@"com.apple.springboard"]) return;
+
+        LSReloadPreferences();
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(), NULL,
+            LSPreferencesChanged,
+            (__bridge CFStringRef)kLSPreferencesNotification, NULL,
+            CFNotificationSuspensionBehaviorDeliverImmediately);
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(), NULL,
+            LSOpenPanelRequested,
+            (__bridge CFStringRef)kLSOpenPanelNotification, NULL,
+            CFNotificationSuspensionBehaviorDeliverImmediately);
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[LSManager sharedManager] start];
+        });
+    }
+}

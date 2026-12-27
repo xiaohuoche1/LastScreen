@@ -1,0 +1,110 @@
+name: Build LastScreen
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build (${{ matrix.scheme }})
+    runs-on: macos-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - scheme: rootless
+            label: 无根 rootless
+          - scheme: roothide
+            label: 隐根 roothide
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install ldid
+        run: brew install ldid
+
+      - name: Install roothide/theos
+        run: |
+          git clone --recursive --depth 1 https://github.com/roothide/theos.git "$HOME/theos"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+          echo "$HOME/theos/bin" >> "$GITHUB_PATH"
+
+      - name: Build ${{ matrix.label }} package
+        env:
+          LC_ALL: C
+        run: |
+          set -o pipefail
+          make clean package \
+            THEOS_PACKAGE_SCHEME=${{ matrix.scheme }} \
+            THEOS_PACKAGE_DEBUG=0 \
+            FINALPACKAGE=1 2>&1 | tee build.log
+
+      - name: Show build warnings on failure
+        if: failure()
+        run: tail -n 200 build.log || true
+
+      - name: Rename package (English file name)
+        run: |
+          set -e
+          version=$(awk '/^Version:/{print $2}' control | tr -d '\r')
+          mkdir -p dist
+          found=0
+          for f in packages/*.deb; do
+            [ -e "$f" ] || continue
+            mv "$f" "dist/LastScreen-${version}-test-${{ matrix.scheme }}.deb"
+            found=1
+          done
+          if [ "$found" = "0" ]; then echo "no deb produced"; exit 1; fi
+          ls -lh dist
+          shasum -a 256 dist/*.deb
+          for d in dist/*.deb; do
+            echo "== $d"; dpkg-deb -f "$d" Package Version Architecture 2>/dev/null || true
+            ar t "$d"
+          done
+
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: LastScreen-${{ matrix.scheme }}
+          path: dist/*.deb
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: LastScreen-*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.deb
+          generate_release_notes: true
