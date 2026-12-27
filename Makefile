@@ -1,10 +1,9 @@
 TARGET := iphone:clang:latest:15.0
 
-# 架构策略：
-#  - SpringBoard 注入侧主 dylib 只编 arm64（arm64e 进程可以正常加载 arm64 切片，
-#    避免任何 arm64e 切片在加载期的问题）；
-#  - 设置包（Preferences 进程）要 arm64+arm64e 双切片，见 LastScreenPrefs/Makefile。
-ARCHS = arm64
+# 架构策略：主 dylib 与设置包都出 arm64 + arm64e 双切片。
+# 这里用的是 macOS Xcode 工具链，arm64e 切片是苹果原生 ABI，
+# SpringBoard（arm64e 进程）与设置进程都能直接加载。
+ARCHS = arm64 arm64e
 
 THEOS_PACKAGE_SCHEME ?= rootless
 INSTALL_TARGET_PROCESSES = SpringBoard
