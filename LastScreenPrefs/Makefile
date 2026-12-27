@@ -11,7 +11,6 @@ BUNDLE_NAME = LastScreenPrefs
 LastScreenPrefs_FILES = LastScreenPrefsController.m
 LastScreenPrefs_INSTALL_PATH = /Library/PreferenceBundles
 LastScreenPrefs_FRAMEWORKS = UIKit Foundation
-LastScreenPrefs_PRIVATE_FRAMEWORKS = Preferences
 LastScreenPrefs_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
 LastScreenPrefs_LDFLAGS = -Wl,-undefined,dynamic_lookup
 
