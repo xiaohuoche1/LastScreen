@@ -5,20 +5,21 @@
 #import <dlfcn.h>
 #import <math.h>
 
-// LastScreen 回到刚才
-// SpringBoard only. While an app is in front, periodically remember a
-// downscaled copy of its last screen (local only). Tap the floating
-// button to see every app's last screen and jump straight back.
-// Private classes/functions are looked up by name and guarded; a changed
-// SpringBoard internal should at worst disable capture, never crash.
+// 回到刚才（LastScreen）
+// 只注入 SpringBoard。App 在前台时，按间隔把它最后的画面缩小存一份（只存本机）。
+// 点屏幕边的悬浮按钮，看每个 App 上次的样子，点图直接跳回去。
+//
+// 覆盖层不再自己建 UIWindow —— 早期在 %ctor 里建窗，SpringBoard 还没有
+// windowScene，窗口建出来不显示，表现就是「开了没有悬浮按钮、点面板没反应」。
+// 现在改成把透明视图挂到 SpringBoard 现成的宿主窗口上，每秒校正一次。
 
-static NSString * const kLSPreferencesDomain = @"com.zhangyu.lastscreen";
+static NSString * const kLSPreferencesDomain = @"com.jiboteng.lastscreen";
 static NSString * const kLSPreferencesPath =
-    @"/var/mobile/Library/Preferences/com.zhangyu.lastscreen.plist";
+    @"/var/mobile/Library/Preferences/com.jiboteng.lastscreen.plist";
 static NSString * const kLSPreferencesNotification =
-    @"com.zhangyu.lastscreen/preferences.changed";
+    @"com.jiboteng.lastscreen/preferences.changed";
 static NSString * const kLSOpenPanelNotification =
-    @"com.zhangyu.lastscreen/openPanel";
+    @"com.jiboteng.lastscreen/openPanel";
 static NSString * const kLSDataDirectory = @"/var/mobile/Library/LastScreen";
 static NSString * const kLSDefaultExcluded =
     @"com.alipay.iphoneclient,com.unionpay.chsp,"
@@ -98,6 +99,17 @@ static id LSCallObject(id target, NSString *selectorName, id argument) {
     }
 }
 
+static id LSCallObject0(id target, NSString *selectorName) {
+    if (!target) return nil;
+    SEL selector = NSSelectorFromString(selectorName);
+    if (![target respondsToSelector:selector]) return nil;
+    @try {
+        return ((id (*)(id, SEL))[target methodForSelector:selector])(target, selector);
+    } @catch (__unused NSException *exception) {
+        return nil;
+    }
+}
+
 static BOOL LSBoolValue(id object, NSString *selectorName, BOOL fallback) {
     if (!object) return fallback;
     SEL selector = NSSelectorFromString(selectorName);
@@ -111,32 +123,31 @@ static BOOL LSBoolValue(id object, NSString *selectorName, BOOL fallback) {
     }
 }
 
-static id LSSharedInstance(NSString *className) {
-    Class cls = NSClassFromString(className);
-    if (!cls) return nil;
-    SEL selector = NSSelectorFromString(@"sharedInstance");
-    if (![cls respondsToSelector:selector]) return nil;
-    @try {
-        return ((id (*)(id, SEL))[cls methodForSelector:selector])(cls, selector);
-    } @catch (__unused NSException *exception) {
-        return nil;
+#pragma mark - Lock state (darwin notify, 不碰 SBBacklightController)
+
+// 启动期过早初始化 SBBacklightController 会把 SpringBoard 一起带走，
+// 锁屏状态改用 darwin notify token 读，拿不到就当作没锁。
+static int LSLockToken(void) {
+    static int token = 0;
+    static int looked = 0;
+    if (!looked) {
+        looked = 1;
+        int (*registerCheck)(const char *, int *) =
+            (int (*)(const char *, int *))dlsym(RTLD_DEFAULT, "notify_register_check");
+        if (registerCheck) registerCheck("com.apple.springboard.lockstate", &token);
     }
+    return token;
 }
 
-static UIWindowScene *LSKeyWindowScene(void) {
-    @try {
-        UIWindowScene *scene =
-            [UIApplication sharedApplication].keyWindow.windowScene;
-        if (scene) return scene;
-        for (UIScene *candidate in
-             [UIApplication sharedApplication].connectedScenes) {
-            if ([candidate isKindOfClass:[UIWindowScene class]]) {
-                return (UIWindowScene *)candidate;
-            }
-        }
-    } @catch (__unused NSException *exception) {
-    }
-    return nil;
+static BOOL LSIsLocked(void) {
+    int token = LSLockToken();
+    if (token == 0) return NO;
+    uint64_t state = 0;
+    int (*getState)(int, uint64_t *) =
+        (int (*)(int, uint64_t *))dlsym(RTLD_DEFAULT, "notify_get_state");
+    if (!getState) return NO;
+    if (getState(token, &state) != 0) return NO;
+    return state != 0;
 }
 
 #pragma mark - Storage helpers
@@ -235,10 +246,9 @@ static BOOL LSImageIsBlank(UIImage *image) {
     CGContextRelease(context);
     uint64_t total = 0;
     for (int i = 0; i < 8 * 8; i++) total += (pixels[i] & 0xFFFFFFu);
-    return total < (uint64_t)(8 * 8 * 6); // 平均亮度低于 6/255 视为黑屏
+    return total < (uint64_t)(8 * 8 * 6);
 }
 
-// 方案 1：私有 UIKit 函数 _UICreateScreenUIImage()（运行时解析）
 static UIImage *LSCaptureViaUIKit(void) {
     typedef UIImage *(*LSCreateScreenImageFunc)(void);
     static LSCreateScreenImageFunc function;
@@ -258,9 +268,6 @@ static UIImage *LSCaptureViaUIKit(void) {
     return image;
 }
 
-// 方案 2：让渲染服务器把当前显示内容画进 IOSurface，
-// 供 _UICreateScreenUIImage 在新系统被改名或返回空时兜底。
-// IOSurface 是私有框架，没有可用头文件，这里全部运行时解析。
 typedef struct __LSIOSurface *LSIOSurfaceRef;
 
 static LSIOSurfaceRef LSCreateSurface(size_t width, size_t height) {
@@ -284,15 +291,17 @@ static LSIOSurfaceRef LSCreateSurface(size_t width, size_t height) {
     CFMutableDictionaryRef properties = CFDictionaryCreateMutable(
         NULL, 6, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     if (!properties) return NULL;
-    CFNumberRef widthValue = CFNumberCreate(NULL, kCFNumberSInt64Type, &width);
-    CFNumberRef heightValue = CFNumberCreate(NULL, kCFNumberSInt64Type, &height);
+    int64_t widthValue64 = (int64_t)width;
+    int64_t heightValue64 = (int64_t)height;
     int64_t bytesPerElement = 4;
     int64_t bytesPerRow = (int64_t)(width * 4);
     int64_t allocSize = (int64_t)(width * height * 4);
+    uint32_t pixelFormat = 0x42475241; // 'BGRA'
+    CFNumberRef widthValue = CFNumberCreate(NULL, kCFNumberSInt64Type, &widthValue64);
+    CFNumberRef heightValue = CFNumberCreate(NULL, kCFNumberSInt64Type, &heightValue64);
     CFNumberRef elementValue = CFNumberCreate(NULL, kCFNumberSInt64Type, &bytesPerElement);
     CFNumberRef rowValue = CFNumberCreate(NULL, kCFNumberSInt64Type, &bytesPerRow);
     CFNumberRef sizeValue = CFNumberCreate(NULL, kCFNumberSInt64Type, &allocSize);
-    uint32_t pixelFormat = 0x42475241; // 'BGRA'
     CFNumberRef formatValue = CFNumberCreate(NULL, kCFNumberSInt32Type, &pixelFormat);
 
     if (widthValue) CFDictionarySetValue(properties, CFSTR("IOSurfaceWidth"), widthValue);
@@ -369,18 +378,19 @@ static UIImage *LSCaptureScreen(void) {
     return nil;
 }
 
-#pragma mark - Passthrough window (only the floating button takes touches)
+#pragma mark - Passthrough overlay view (只有按钮吃触摸)
 
-@interface LSPassthroughWindow : UIWindow
-@property (nonatomic, weak) UIView *targetView;
+@interface LSPassthroughView : UIView
 @end
 
-@implementation LSPassthroughWindow
+@implementation LSPassthroughView
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    if (!self.targetView || self.targetView.hidden) return nil;
-    CGPoint local = [self convertPoint:point toView:self.targetView];
-    if ([self.targetView pointInside:local withEvent:event]) {
-        return [self.targetView hitTest:local withEvent:event];
+    for (UIView *subview in self.subviews) {
+        if (subview.hidden || subview.alpha < 0.01) continue;
+        CGPoint local = [subview convertPoint:point fromView:self];
+        if ([subview pointInside:local withEvent:event]) {
+            return [subview hitTest:local withEvent:event];
+        }
     }
     return nil;
 }
@@ -397,9 +407,9 @@ static UIImage *LSCaptureScreen(void) {
 
 @interface LSManager ()
 @property (nonatomic, strong) NSTimer *timer;
-@property (nonatomic, strong) LSPassthroughWindow *buttonWindow;
+@property (nonatomic, strong) LSPassthroughView *buttonHostView;
 @property (nonatomic, strong) UIButton *floatingButton;
-@property (nonatomic, strong) UIWindow *panelWindow;
+@property (nonatomic, strong) UIView *panelHostView;
 @property (nonatomic, strong) UIScrollView *panelScrollView;
 @property (nonatomic, strong) UIView *panelGridView;
 @property (nonatomic, strong) UILabel *panelEmptyLabel;
@@ -412,6 +422,7 @@ static UIImage *LSCaptureScreen(void) {
 @property (nonatomic, copy) NSString *pendingBundleID;
 @property (nonatomic, copy) NSString *pendingName;
 @property (nonatomic, assign) NSUInteger tickCount;
+@property (nonatomic, assign) BOOL placedButton;
 @end
 
 @implementation LSManager
@@ -437,14 +448,72 @@ static UIImage *LSCaptureScreen(void) {
     LSEnsureDataDirectory();
     [self loadEntries];
     [self cleanupExpiredEntries];
-    [self ensureButtonWindow];
     [self applyPreferences];
+
+    // 第一次触发延后，等 SpringBoard 起来、窗口就绪
     [self.timer invalidate];
-    self.timer = [NSTimer scheduledTimerWithTimeInterval:1.0
-                                                  target:self
-                                                selector:@selector(tick)
-                                                userInfo:nil
-                                                 repeats:YES];
+    self.timer = [[NSTimer alloc]
+        initWithFireDate:[NSDate dateWithTimeIntervalSinceNow:2.5]
+                interval:1.0
+                  target:self
+                selector:@selector(tick)
+                userInfo:nil
+                 repeats:YES];
+    [[NSRunLoop mainRunLoop] addTimer:self.timer forMode:NSRunLoopCommonModes];
+}
+
+#pragma mark Host window
+
+- (NSArray<UIWindow *> *)allWindows {
+    NSMutableArray *list = [NSMutableArray array];
+    @try {
+        for (UIWindow *window in [UIApplication sharedApplication].windows) {
+            if (window && ![list containsObject:window]) [list addObject:window];
+        }
+        for (UIScene *scene in [[UIApplication sharedApplication] connectedScenes]) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+                if (window && ![list containsObject:window]) [list addObject:window];
+            }
+        }
+    } @catch (__unused NSException *exception) {
+    }
+    return list;
+}
+
+- (BOOL)isOverlayHostCandidate:(UIWindow *)window screen:(CGRect)screen {
+    if (!window || window.hidden) return NO;
+    if (!isfinite(window.alpha) || window.alpha <= 0.01) return NO;
+    if (!isfinite(window.windowLevel)) return NO;
+    if (window.windowLevel > 10000.0 || window.windowLevel < -1.0) return NO;
+    NSString *className = NSStringFromClass([window class]);
+    if (!className) return NO;
+    if ([className containsString:@"TouchVisualizer"]) return NO;
+    if ([className containsString:@"TextEffects"]) return NO;
+    if ([className containsString:@"Keyboard"]) return NO;
+    // 只挂到铺满屏幕的「承载界面」窗口，状态栏那种窄窗挂上去按钮看不见
+    if (CGRectGetWidth(window.bounds) < CGRectGetWidth(screen) * 0.9) return NO;
+    if (CGRectGetHeight(window.bounds) < CGRectGetHeight(screen) * 0.8) return NO;
+    return YES;
+}
+
+- (UIWindow *)hostWindow {
+    CGRect screen = [UIScreen mainScreen].bounds;
+    NSArray<UIWindow *> *windows = [self allWindows];
+    UIWindow *best = nil;
+    for (UIWindow *window in windows) {
+        if (![self isOverlayHostCandidate:window screen:screen]) continue;
+        if (!best || window.windowLevel >= best.windowLevel) best = window;
+    }
+    if (best) return best;
+    for (UIWindow *window in windows) {
+        if (!window || window.hidden) continue;
+        if (!isfinite(window.alpha) || window.alpha <= 0.01) continue;
+        if (CGRectGetWidth(window.bounds) < CGRectGetWidth(screen) * 0.9) continue;
+        if (CGRectGetHeight(window.bounds) < CGRectGetHeight(screen) * 0.8) continue;
+        if (!best || window.windowLevel < best.windowLevel) best = window;
+    }
+    return best;
 }
 
 #pragma mark Entries storage
@@ -513,7 +582,7 @@ static UIImage *LSCaptureScreen(void) {
     return [list copy];
 }
 
-#pragma mark Frontmost app / device state
+#pragma mark Frontmost app
 
 - (NSString *)appDisplayName:(NSString *)bundleID {
     Class proxyClass = NSClassFromString(@"LSApplicationProxy");
@@ -529,7 +598,6 @@ static UIImage *LSCaptureScreen(void) {
         ? name : bundleID;
 }
 
-// 三条路依次试：UIApplication 私有属性 → SpringBoardServices 的两个 C 函数
 - (NSString *)frontmostBundleID {
     @try {
         UIApplication *application = [UIApplication sharedApplication];
@@ -579,23 +647,12 @@ static UIImage *LSCaptureScreen(void) {
     return nil;
 }
 
-- (BOOL)isLocked {
-    id manager = LSSharedInstance(@"SBLockScreenManager");
-    if (LSBoolValue(manager, @"isUILocked", NO)) return YES;
-    return LSBoolValue(manager, @"isLockScreenActive", NO);
-}
-
-- (BOOL)isScreenOn {
-    id controller = LSSharedInstance(@"SBBacklightController");
-    return LSBoolValue(controller, @"screenIsOn", YES);
-}
-
 #pragma mark Capture
 
 - (void)tick {
-    // 通知路径是实时的，这里每 3 秒再兜底同步一次偏好
     self.tickCount += 1;
     if (self.tickCount % 3 == 0) [self applyPreferences];
+    [self attachOverlays];
     if (!gLSEnabled || self.panelOpen || self.capturing) return;
     NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
     if (now - self.lastCaptureAt < gLSCaptureInterval) return;
@@ -604,7 +661,7 @@ static UIImage *LSCaptureScreen(void) {
 }
 
 - (void)captureCurrentScreen {
-    if ([self isLocked] || ![self isScreenOn]) return;
+    if (LSIsLocked()) return;
     NSString *bundleID = [self frontmostBundleID];
     if (!bundleID || [bundleID isEqualToString:@"com.apple.springboard"]) return;
     if ([gLSExcluded containsObject:bundleID]) return;
@@ -613,8 +670,7 @@ static UIImage *LSCaptureScreen(void) {
     self.pendingBundleID = bundleID;
     self.pendingName = [self appDisplayName:bundleID];
 
-    // 先藏按钮，等一帧再截，否则按钮会出现在缩略图里
-    if (self.buttonWindow) self.buttonWindow.hidden = YES;
+    self.buttonHostView.hidden = YES;
     [CATransaction flush];
     [NSObject cancelPreviousPerformRequestsWithTarget:self
                                              selector:@selector(performCapture)
@@ -632,7 +688,7 @@ static UIImage *LSCaptureScreen(void) {
     self.capturing = NO;
 
     UIImage *screenshot = LSCaptureScreen();
-    [self applyPreferences]; // 把按钮显隐恢复正确
+    [self applyPreferences];
 
     if (!bundleID || !screenshot) return;
     if ([bundleID isEqualToString:@"com.apple.springboard"]) return;
@@ -664,50 +720,85 @@ static UIImage *LSCaptureScreen(void) {
 
 #pragma mark Floating button
 
-- (void)ensureButtonWindow {
-    if (self.buttonWindow) return;
-    CGRect bounds = [UIScreen mainScreen].bounds;
-    UIWindowScene *scene = LSKeyWindowScene();
-    LSPassthroughWindow *window = scene
-        ? [[LSPassthroughWindow alloc] initWithWindowScene:scene]
-        : [[LSPassthroughWindow alloc] initWithFrame:bounds];
-    window.frame = bounds;
-    window.windowLevel = UIWindowLevelStatusBar + 10.0;
-    window.backgroundColor = [UIColor clearColor];
-    window.hidden = NO;
+- (void)ensureButtonViews {
+    if (!self.buttonHostView) {
+        LSPassthroughView *host =
+            [[LSPassthroughView alloc] initWithFrame:[UIScreen mainScreen].bounds];
+        host.backgroundColor = [UIColor clearColor];
+        host.userInteractionEnabled = YES;
+        self.buttonHostView = host;
 
-    UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
-    button.frame = CGRectMake(0, 0, 48, 48);
-    button.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.55];
-    button.layer.cornerRadius = 24.0;
-    button.layer.borderWidth = 1.0;
-    button.layer.borderColor =
-        [[UIColor whiteColor] colorWithAlphaComponent:0.35].CGColor;
-    UIImage *icon = [UIImage systemImageNamed:@"clock.arrow.circlepath"];
-    if (icon) {
-        [button setImage:icon forState:UIControlStateNormal];
-        button.tintColor = [UIColor whiteColor];
-    } else {
-        [button setTitle:@"↩" forState:UIControlStateNormal];
-        [button setTitleColor:[UIColor whiteColor]
-                     forState:UIControlStateNormal];
+        UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+        button.frame = CGRectMake(0, 0, 48, 48);
+        button.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.55];
+        button.layer.cornerRadius = 24.0;
+        button.layer.borderWidth = 1.0;
+        button.layer.borderColor =
+            [[UIColor whiteColor] colorWithAlphaComponent:0.35].CGColor;
+        UIImage *icon = [UIImage systemImageNamed:@"clock.arrow.circlepath"];
+        if (icon) {
+            [button setImage:icon forState:UIControlStateNormal];
+            button.tintColor = [UIColor whiteColor];
+        } else {
+            [button setTitle:@"↩" forState:UIControlStateNormal];
+            [button setTitleColor:[UIColor whiteColor]
+                         forState:UIControlStateNormal];
+        }
+        [button addTarget:self
+                   action:@selector(floatingButtonTapped:)
+         forControlEvents:UIControlEventTouchUpInside];
+        UIPanGestureRecognizer *pan =
+            [[UIPanGestureRecognizer alloc] initWithTarget:self
+                                                    action:@selector(floatingButtonPanned:)];
+        [button addGestureRecognizer:pan];
+        [host addSubview:button];
+        self.floatingButton = button;
     }
-    button.center = [self savedButtonCenter];
-    [button addTarget:self
-               action:@selector(floatingButtonTapped:)
-     forControlEvents:UIControlEventTouchUpInside];
-    UIPanGestureRecognizer *pan =
-        [[UIPanGestureRecognizer alloc] initWithTarget:self
-                                                action:@selector(floatingButtonPanned:)];
-    [button addGestureRecognizer:pan];
-    [window addSubview:button];
-    window.targetView = button;
-    self.buttonWindow = window;
-    self.floatingButton = button;
+
+    if (!self.floatingButton.superview) {
+        [self.buttonHostView addSubview:self.floatingButton];
+    }
+    if (!self.placedButton) {
+        self.floatingButton.center = [self savedButtonCenter];
+        self.placedButton = YES;
+    }
+}
+
+// 把覆盖层挂到当前宿主窗口上，并跟随窗口尺寸
+- (void)attachOverlays {
+    [self ensureButtonViews];
+    UIWindow *host = [self hostWindow];
+    if (host) {
+        if (self.buttonHostView.superview != host) {
+            [self.buttonHostView removeFromSuperview];
+            self.buttonHostView.frame = host.bounds;
+            [host addSubview:self.buttonHostView];
+        } else if (!CGRectEqualToRect(self.buttonHostView.frame, host.bounds)) {
+            self.buttonHostView.frame = host.bounds;
+        }
+        if (self.panelOpen && self.panelHostView &&
+            self.panelHostView.superview != host) {
+            [self.panelHostView removeFromSuperview];
+            self.panelHostView.frame = host.bounds;
+            [host addSubview:self.panelHostView];
+        }
+        [host bringSubviewToFront:self.buttonHostView];
+        if (self.panelOpen && self.panelHostView) {
+            [host bringSubviewToFront:self.panelHostView];
+        }
+    }
+
+    self.buttonHostView.hidden =
+        !gLSEnabled || !gLSShowButton || self.panelOpen || self.capturing;
+}
+
+- (CGRect)buttonBounds {
+    if (self.buttonHostView) return self.buttonHostView.bounds;
+    return [UIScreen mainScreen].bounds;
 }
 
 - (CGPoint)savedButtonCenter {
-    CGRect bounds = [UIScreen mainScreen].bounds;
+    CGRect bounds = [self buttonBounds];
     NSDictionary *saved = [NSDictionary dictionaryWithContentsOfFile:
         [kLSDataDirectory stringByAppendingPathComponent:@"button.plist"]];
     NSNumber *x = saved[@"x"];
@@ -738,18 +829,17 @@ static UIImage *LSCaptureScreen(void) {
 }
 
 - (void)floatingButtonPanned:(UIPanGestureRecognizer *)pan {
-    CGPoint translation = [pan translationInView:self.buttonWindow];
+    CGPoint translation = [pan translationInView:self.buttonHostView];
     CGPoint center = self.floatingButton.center;
     center.x += translation.x;
     center.y += translation.y;
-    CGRect bounds = [UIScreen mainScreen].bounds;
+    CGRect bounds = [self buttonBounds];
     center.x = MIN(MAX(center.x, 28.0), CGRectGetWidth(bounds) - 28.0);
     center.y = MIN(MAX(center.y, 70.0), CGRectGetHeight(bounds) - 50.0);
     self.floatingButton.center = center;
-    [pan setTranslation:CGPointZero inView:self.buttonWindow];
+    [pan setTranslation:CGPointZero inView:self.buttonHostView];
     if (pan.state == UIGestureRecognizerStateEnded ||
         pan.state == UIGestureRecognizerStateCancelled) {
-        // 松手自动贴边，少挡住内容
         CGFloat targetX = center.x < CGRectGetWidth(bounds) / 2.0
             ? 34.0 : CGRectGetWidth(bounds) - 34.0;
         [UIView animateWithDuration:0.2 animations:^{
@@ -769,22 +859,18 @@ static UIImage *LSCaptureScreen(void) {
     [self loadEntries];
     [self cleanupExpiredEntries];
     self.panelOpen = YES;
-    if (self.buttonWindow) self.buttonWindow.hidden = YES;
 
-    CGRect bounds = [UIScreen mainScreen].bounds;
-    UIWindowScene *scene = LSKeyWindowScene();
-    UIWindow *window = scene
-        ? [[UIWindow alloc] initWithWindowScene:scene]
-        : [[UIWindow alloc] initWithFrame:bounds];
-    window.frame = bounds;
-    window.windowLevel = UIWindowLevelStatusBar + 20.0;
-    window.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.45];
-    window.hidden = NO;
+    UIWindow *host = [self hostWindow];
+    CGRect bounds = host ? host.bounds : [UIScreen mainScreen].bounds;
 
+    UIView *container = [[UIView alloc] initWithFrame:bounds];
+    container.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.45];
+    container.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                 UIViewAutoresizingFlexibleHeight;
     UITapGestureRecognizer *backgroundTap =
         [[UITapGestureRecognizer alloc] initWithTarget:self
                                                 action:@selector(backgroundTapped:)];
-    [window addGestureRecognizer:backgroundTap];
+    [container addGestureRecognizer:backgroundTap];
 
     CGFloat cardMargin = 16.0;
     CGFloat cardTop = 70.0;
@@ -795,7 +881,7 @@ static UIImage *LSCaptureScreen(void) {
     card.backgroundColor = [UIColor systemBackgroundColor];
     card.layer.cornerRadius = 24.0;
     card.clipsToBounds = YES;
-    [window addSubview:card];
+    [container addSubview:card];
 
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(
         20, 16, CGRectGetWidth(card.bounds) - 160, 30)];
@@ -849,8 +935,15 @@ static UIImage *LSCaptureScreen(void) {
     [scroll addSubview:empty];
     self.panelEmptyLabel = empty;
 
-    self.panelWindow = window;
+    self.panelHostView = container;
     [self rebuildPanelGrid];
+
+    if (host) {
+        container.frame = host.bounds;
+        [host addSubview:container];
+        [host bringSubviewToFront:container];
+    }
+    self.buttonHostView.hidden = YES;
 
     card.alpha = 0.0;
     card.transform = CGAffineTransformMakeScale(0.96, 0.96);
@@ -861,9 +954,9 @@ static UIImage *LSCaptureScreen(void) {
 }
 
 - (void)backgroundTapped:(UITapGestureRecognizer *)gesture {
-    CGPoint point = [gesture locationInView:self.panelWindow];
-    for (UIView *subview in self.panelWindow.subviews) {
-        if (CGRectContainsPoint(subview.frame, point)) return; // 点在卡片里，忽略
+    CGPoint point = [gesture locationInView:self.panelHostView];
+    for (UIView *subview in self.panelHostView.subviews) {
+        if (CGRectContainsPoint(subview.frame, point)) return;
     }
     [self closePanel];
 }
@@ -876,6 +969,7 @@ static UIImage *LSCaptureScreen(void) {
     self.panelEmptyLabel.hidden = self.panelEntries.count > 0;
 
     CGFloat width = CGRectGetWidth(self.panelScrollView.bounds);
+    if (width < 1.0) width = CGRectGetWidth([UIScreen mainScreen].bounds) - 64.0;
     CGFloat padding = 16.0;
     CGFloat spacing = 14.0;
     CGFloat cellWidth = (width - padding * 2.0 - spacing) / 2.0;
@@ -980,8 +1074,8 @@ static UIImage *LSCaptureScreen(void) {
 - (void)closePanel {
     if (!self.panelOpen) return;
     self.panelOpen = NO;
-    self.panelWindow.hidden = YES;
-    self.panelWindow = nil;
+    [self.panelHostView removeFromSuperview];
+    self.panelHostView = nil;
     self.panelScrollView = nil;
     self.panelGridView = nil;
     self.panelEmptyLabel = nil;
@@ -993,9 +1087,8 @@ static UIImage *LSCaptureScreen(void) {
 
 - (void)applyPreferences {
     LSReloadPreferences();
-    [self ensureButtonWindow];
-    self.buttonWindow.hidden =
-        !gLSEnabled || !gLSShowButton || self.panelOpen || self.capturing;
+    [self ensureButtonViews];
+    [self attachOverlays];
     if (!gLSEnabled && self.panelOpen) [self closePanel];
 }
 

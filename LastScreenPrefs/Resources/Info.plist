@@ -5,11 +5,11 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>English</string>
 	<key>CFBundleDisplayName</key>
-	<string>LastScreen</string>
+	<string>回到刚才</string>
 	<key>CFBundleExecutable</key>
 	<string>LastScreenPrefs</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.zhangyu.lastscreen.prefs</string>
+	<string>com.jiboteng.lastscreen.prefs</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>BNDL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.0</string>
+	<string>0.1.1</string>
 	<key>CFBundleVersion</key>
-	<string>0.1.0</string>
+	<string>0.1.1</string>
 	<key>NSPrincipalClass</key>
 	<string>LastScreenPrefsController</string>
 </dict>

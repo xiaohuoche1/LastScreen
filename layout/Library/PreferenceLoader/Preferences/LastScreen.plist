@@ -13,7 +13,7 @@
 		<key>isController</key>
 		<true/>
 		<key>label</key>
-		<string>LastScreen 回到刚才</string>
+		<string>回到刚才</string>
 	</dict>
 </dict>
 </plist>

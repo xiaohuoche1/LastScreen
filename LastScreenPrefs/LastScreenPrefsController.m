@@ -16,7 +16,7 @@
 - (void)openPanel:(PSSpecifier *)specifier {
     CFNotificationCenterPostNotification(
         CFNotificationCenterGetDarwinNotifyCenter(),
-        CFSTR("com.zhangyu.lastscreen/openPanel"),
+        CFSTR("com.jiboteng.lastscreen/openPanel"),
         NULL, NULL, true);
 }
 
@@ -168,6 +168,215 @@
                                      completionHandler:nil];
         }
     }];
+}
+
+
+@end
+
+@interface LastScreenPrefsController (Excluded)
+- (void)editExcluded:(PSSpecifier *)specifier;
+@end
+#pragma mark - 选择不记录的 App
+
+static NSString *LSCurrentExcludedText(void) {
+    CFPropertyListRef value = CFPreferencesCopyAppValue(
+        CFSTR("excludedBundleIDs"), CFSTR("com.jiboteng.lastscreen"));
+    NSString *text = nil;
+    if (value && CFGetTypeID(value) == CFStringGetTypeID()) {
+        text = [(__bridge NSString *)value copy];
+    }
+    if (value) CFRelease(value);
+    if (![text length]) {
+        text = @"com.alipay.iphoneclient,com.unionpay.chsp,"
+                "com.agilebits.onepassword-ios,com.8bit.bitwarden,"
+                "com.google.Authenticator,com.microsoft.Authenticator,"
+                "com.apple.Passbook,com.apple.Preferences,com.apple.camera,"
+                "com.apple.springboard";
+    }
+    return text;
+}
+
+static NSMutableSet *LSCurrentExcludedSet(void) {
+    NSMutableSet *set = [NSMutableSet set];
+    NSCharacterSet *separators =
+        [NSCharacterSet characterSetWithCharactersInString:@",; \n\r\t"];
+    for (NSString *part in [LSCurrentExcludedText()
+             componentsSeparatedByCharactersInSet:separators]) {
+        if ([part length]) [set addObject:part];
+    }
+    return set;
+}
+
+static void LSSaveExcludedSet(NSSet *set) {
+    NSArray *sorted = [[set allObjects]
+        sortedArrayUsingSelector:@selector(compare:)];
+    NSString *text = [sorted componentsJoinedByString:@","];
+    CFPreferencesSetAppValue(CFSTR("excludedBundleIDs"),
+                             (__bridge CFStringRef)text,
+                             CFSTR("com.jiboteng.lastscreen"));
+    CFPreferencesAppSynchronize(CFSTR("com.jiboteng.lastscreen"));
+    CFNotificationCenterPostNotification(
+        CFNotificationCenterGetDarwinNotifyCenter(),
+        CFSTR("com.jiboteng.lastscreen/preferences.changed"),
+        NULL, NULL, true);
+}
+
+@interface LSExcludedPickerController : UITableViewController
+@property (nonatomic, strong) NSArray<NSDictionary *> *apps;
+@property (nonatomic, strong) NSMutableSet<NSString *> *excluded;
+@end
+
+@implementation LSExcludedPickerController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"不记录的 App";
+    self.tableView.rowHeight = 52.0;
+    self.navigationItem.leftBarButtonItem =
+        [[UIBarButtonItem alloc] initWithTitle:@"取消"
+                                         style:UIBarButtonItemStylePlain
+                                        target:self
+                                        action:@selector(ls_cancel)];
+    self.navigationItem.rightBarButtonItem =
+        [[UIBarButtonItem alloc] initWithTitle:@"保存"
+                                         style:UIBarButtonItemStyleDone
+                                        target:self
+                                        action:@selector(ls_save)];
+}
+
+- (void)ls_cancel {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)ls_save {
+    LSSaveExcludedSet(self.excluded);
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (NSInteger)tableView:(UITableView *)tableView
+ numberOfRowsInSection:(NSInteger)section {
+    return (NSInteger)self.apps.count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView
+         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    static NSString *identifier = @"LSAppCell";
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:identifier];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                      reuseIdentifier:identifier];
+    }
+    NSDictionary *app = self.apps[(NSUInteger)indexPath.row];
+    cell.textLabel.text = app[@"name"];
+    cell.detailTextLabel.text = app[@"id"];
+    cell.detailTextLabel.font = [UIFont systemFontOfSize:11];
+    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+    cell.accessoryType = [self.excluded containsObject:app[@"id"]]
+        ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    cell.tintColor = [UIColor systemGreenColor];
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView
+    didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    NSDictionary *app = self.apps[(NSUInteger)indexPath.row];
+    NSString *bundleID = app[@"id"];
+    if ([self.excluded containsObject:bundleID]) {
+        [self.excluded removeObject:bundleID];
+    } else {
+        [self.excluded addObject:bundleID];
+    }
+    [tableView reloadRowsAtIndexPaths:@[indexPath]
+                     withRowAnimation:UITableViewRowAnimationNone];
+}
+
+@end
+
+@implementation LastScreenPrefsController (Excluded)
+
+- (void)editExcluded:(PSSpecifier *)specifier {
+    NSMutableArray *list = [NSMutableArray array];
+    Class workspaceClass = NSClassFromString(@"LSApplicationWorkspace");
+    if (workspaceClass) {
+        SEL defaultSel = NSSelectorFromString(@"defaultWorkspace");
+        id workspace = [workspaceClass respondsToSelector:defaultSel]
+            ? ((id (*)(id, SEL))[workspaceClass methodForSelector:defaultSel])(
+                  workspaceClass, defaultSel)
+            : nil;
+        SEL allSel = NSSelectorFromString(@"allInstalledApplications");
+        NSArray *apps = nil;
+        if (workspace && [workspace respondsToSelector:allSel]) {
+            apps = ((id (*)(id, SEL))[workspace methodForSelector:allSel])(
+                workspace, allSel);
+        }
+        for (id proxy in apps) {
+            NSString *bundleID = nil;
+            NSString *name = nil;
+            @try {
+                bundleID = [proxy valueForKey:@"bundleIdentifier"];
+                name = [proxy valueForKey:@"localizedName"];
+            } @catch (__unused NSException *exception) {
+                continue;
+            }
+            if (![bundleID isKindOfClass:[NSString class]] || ![bundleID length]) {
+                continue;
+            }
+            if ([[bundleID lowercaseString] hasPrefix:@"com.apple."] &&
+                ![bundleID isEqualToString:@"com.apple.Preferences"] &&
+                ![bundleID isEqualToString:@"com.apple.camera"] &&
+                ![bundleID isEqualToString:@"com.apple.Passbook"] &&
+                ![bundleID isEqualToString:@"com.apple.springboard"]) {
+                continue;
+            }
+            if (![name isKindOfClass:[NSString class]] || ![name length]) {
+                name = bundleID;
+            }
+            [list addObject:@{ @"id": bundleID, @"name": name }];
+        }
+    }
+
+    if (!list.count) {
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:@"读取应用列表失败"
+                             message:@"请手动填写 Bundle ID，多个用逗号分隔。"
+                      preferredStyle:UIAlertControllerStyleAlert];
+        NSString *current = LSCurrentExcludedText();
+        [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+            field.text = current;
+            field.placeholder = @"com.example.app,com.example.two";
+        }];
+        [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+                                                  style:UIAlertActionStyleCancel
+                                                handler:nil]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"保存"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            NSString *text = alert.textFields.firstObject.text ?: @"";
+            NSMutableSet *set = [NSMutableSet set];
+            NSCharacterSet *separators =
+                [NSCharacterSet characterSetWithCharactersInString:@",; \n\r\t"];
+            for (NSString *part in [text componentsSeparatedByCharactersInSet:separators]) {
+                if ([part length]) [set addObject:part];
+            }
+            LSSaveExcludedSet(set);
+            [self reloadSpecifiers];
+        }]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+
+    [list sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [a[@"name"] localizedStandardCompare:b[@"name"]];
+    }];
+
+    LSExcludedPickerController *picker =
+        [[LSExcludedPickerController alloc] initWithStyle:UITableViewStylePlain];
+    picker.apps = list;
+    picker.excluded = LSCurrentExcludedSet();
+    UINavigationController *nav =
+        [[UINavigationController alloc] initWithRootViewController:picker];
+    [self presentViewController:nav animated:YES completion:nil];
 }
 
 @end
