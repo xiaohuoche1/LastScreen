@@ -4,6 +4,7 @@
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import <math.h>
+#import <stdarg.h>
 
 // 回到刚才（LastScreen）
 // 只注入 SpringBoard。App 在前台时，按间隔把它最后的画面缩小存一份（只存本机）。
@@ -27,6 +28,46 @@ static NSString * const kLSDefaultExcluded =
      "com.google.Authenticator,com.microsoft.Authenticator,"
      "com.apple.Passbook,com.apple.Preferences,com.apple.camera,"
      "com.apple.springboard";
+
+static NSString *LSDebugLogPath(void) {
+    return [kLSDataDirectory stringByAppendingPathComponent:@"debug.log"];
+}
+
+// 轻量日志：写文件，方便真机上出问题时直接看
+static void LSLog(NSString *format, ...) {
+    va_list args;
+    va_start(args, format);
+    NSString *line = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+    formatter.dateFormat = @"MM-dd HH:mm:ss";
+    NSString *stamped = [NSString stringWithFormat:@"[%@] %@\n",
+        [formatter stringFromDate:[NSDate date]], line];
+    NSFileManager *manager = [NSFileManager defaultManager];
+    if (![manager fileExistsAtPath:kLSDataDirectory]) {
+        [manager createDirectoryAtPath:kLSDataDirectory
+           withIntermediateDirectories:YES attributes:nil error:nil];
+    }
+    NSString *path = LSDebugLogPath();
+    NSDictionary *attributes = [manager attributesOfItemAtPath:path error:nil];
+    if ([attributes fileSize] > 65536) {
+        [stamped writeToFile:path atomically:YES encoding:NSUTF8StringEncoding
+                       error:nil];
+        return;
+    }
+    NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:path];
+    if (!handle) {
+        [stamped writeToFile:path atomically:YES encoding:NSUTF8StringEncoding
+                       error:nil];
+        return;
+    }
+    @try {
+        [handle seekToEndOfFile];
+        [handle writeData:[stamped dataUsingEncoding:NSUTF8StringEncoding]];
+        [handle closeFile];
+    } @catch (__unused NSException *exception) {
+    }
+}
 
 static BOOL gLSEnabled = YES;
 static BOOL gLSShowButton = YES;
@@ -396,6 +437,25 @@ static UIImage *LSCaptureScreen(void) {
 }
 @end
 
+/// 自己建的透明窗口：命中不到子视图时返回 nil，
+/// 这样按钮之外的区域触摸会继续落到下面（不会挡住 App / 桌面）
+@interface LSOverlayWindow : UIWindow
+@end
+
+@implementation LSOverlayWindow
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.hidden || !self.isUserInteractionEnabled) return nil;
+    for (UIView *subview in [self.subviews reverseObjectEnumerator]) {
+        if (subview.hidden || subview.alpha < 0.01) continue;
+        CGPoint local = [subview convertPoint:point fromView:self];
+        if (![subview pointInside:local withEvent:event]) continue;
+        UIView *hit = [subview hitTest:local withEvent:event];
+        if (hit) return hit;
+    }
+    return nil;
+}
+@end
+
 #pragma mark - Manager
 
 @interface LSManager : NSObject
@@ -409,6 +469,7 @@ static UIImage *LSCaptureScreen(void) {
 @property (nonatomic, strong) NSTimer *timer;
 @property (nonatomic, strong) LSPassthroughView *buttonHostView;
 @property (nonatomic, strong) UIButton *floatingButton;
+@property (nonatomic, strong) LSOverlayWindow *overlayWindow;
 @property (nonatomic, strong) UIView *panelHostView;
 @property (nonatomic, strong) UIScrollView *panelScrollView;
 @property (nonatomic, strong) UIView *panelGridView;
@@ -491,29 +552,77 @@ static UIImage *LSCaptureScreen(void) {
     if ([className containsString:@"TouchVisualizer"]) return NO;
     if ([className containsString:@"TextEffects"]) return NO;
     if ([className containsString:@"Keyboard"]) return NO;
-    // 只挂到铺满屏幕的「承载界面」窗口，状态栏那种窄窗挂上去按钮看不见
-    if (CGRectGetWidth(window.bounds) < CGRectGetWidth(screen) * 0.9) return NO;
-    if (CGRectGetHeight(window.bounds) < CGRectGetHeight(screen) * 0.8) return NO;
+    if (CGRectGetWidth(window.bounds) < 1.0 ||
+        CGRectGetHeight(window.bounds) < 1.0) return NO;
     return YES;
 }
 
 - (UIWindow *)hostWindow {
     CGRect screen = [UIScreen mainScreen].bounds;
     NSArray<UIWindow *> *windows = [self allWindows];
+    CGFloat screenArea = MAX(CGRectGetWidth(screen) * CGRectGetHeight(screen), 1.0);
     UIWindow *best = nil;
+    CGFloat bestScore = -1.0;
     for (UIWindow *window in windows) {
         if (![self isOverlayHostCandidate:window screen:screen]) continue;
-        if (!best || window.windowLevel >= best.windowLevel) best = window;
-    }
-    if (best) return best;
-    for (UIWindow *window in windows) {
-        if (!window || window.hidden) continue;
-        if (!isfinite(window.alpha) || window.alpha <= 0.01) continue;
-        if (CGRectGetWidth(window.bounds) < CGRectGetWidth(screen) * 0.9) continue;
-        if (CGRectGetHeight(window.bounds) < CGRectGetHeight(screen) * 0.8) continue;
-        if (!best || window.windowLevel < best.windowLevel) best = window;
+        CGFloat area = CGRectGetWidth(window.bounds) * CGRectGetHeight(window.bounds);
+        // 面积为主（铺满屏幕的界面窗优先），层级作次
+        CGFloat score = (area / screenArea) * 1000.0 + window.windowLevel;
+        if (score > bestScore) {
+            bestScore = score;
+            best = window;
+        }
     }
     return best;
+}
+
+- (UIWindowScene *)activeWindowScene {
+    NSArray<UIScene *> *scenes = nil;
+    @try {
+        scenes = [[UIApplication sharedApplication] connectedScenes].allObjects;
+    } @catch (__unused NSException *exception) {
+        scenes = nil;
+    }
+    UIWindowScene *any = nil;
+    for (UIScene *scene in scenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        if (!any) any = (UIWindowScene *)scene;
+        if (scene.activationState == UISceneActivationStateForegroundActive) {
+            return (UIWindowScene *)scene;
+        }
+    }
+    return any;
+}
+
+/// 自建一层透明窗口挂在 SpringBoard 的场景上：层级盖过 App，但按钮之外不挡触摸
+- (BOOL)ensureOverlayWindow {
+    if (self.overlayWindow && self.overlayWindow.windowScene &&
+        !self.overlayWindow.hidden) {
+        return YES;
+    }
+    UIWindowScene *scene = [self activeWindowScene];
+    if (!scene) {
+        LSLog(@"no window scene yet");
+        return NO;
+    }
+    CGRect bounds = scene.coordinateSpace.bounds;
+    if (CGRectGetWidth(bounds) < 1.0 || CGRectGetHeight(bounds) < 1.0) {
+        bounds = [UIScreen mainScreen].bounds;
+    }
+    LSOverlayWindow *window = [[LSOverlayWindow alloc] initWithWindowScene:scene];
+    window.frame = bounds;
+    window.windowLevel = 100.0;
+    window.backgroundColor = [UIColor clearColor];
+    window.opaque = NO;
+    window.hidden = NO;
+    UIViewController *root = [[UIViewController alloc] init];
+    root.view.backgroundColor = [UIColor clearColor];
+    root.view.frame = window.bounds;
+    window.rootViewController = root;
+    self.overlayWindow = window;
+    LSLog(@"created overlay window level=100 bounds=%.0fx%.0f scene=%@",
+          bounds.size.width, bounds.size.height, NSStringFromClass([scene class]));
+    return YES;
 }
 
 #pragma mark Entries storage
@@ -767,29 +876,57 @@ static UIImage *LSCaptureScreen(void) {
 // 把覆盖层挂到当前宿主窗口上，并跟随窗口尺寸
 - (void)attachOverlays {
     [self ensureButtonViews];
-    UIWindow *host = [self hostWindow];
-    if (host) {
-        if (self.buttonHostView.superview != host) {
+
+    UIView *parent = nil;
+    BOOL ownWindow = [self ensureOverlayWindow];
+    if (ownWindow) {
+        parent = self.overlayWindow;
+        // 自己建的窗口就是根，直接把按钮宿主放进去
+        if (self.buttonHostView.superview != parent) {
             [self.buttonHostView removeFromSuperview];
-            self.buttonHostView.frame = host.bounds;
-            [host addSubview:self.buttonHostView];
-        } else if (!CGRectEqualToRect(self.buttonHostView.frame, host.bounds)) {
-            self.buttonHostView.frame = host.bounds;
+            [parent addSubview:self.buttonHostView];
         }
+        self.buttonHostView.frame = parent.bounds;
         if (self.panelOpen && self.panelHostView &&
-            self.panelHostView.superview != host) {
+            self.panelHostView.superview != parent) {
             [self.panelHostView removeFromSuperview];
-            self.panelHostView.frame = host.bounds;
-            [host addSubview:self.panelHostView];
+            [parent addSubview:self.panelHostView];
+            self.panelHostView.frame = parent.bounds;
         }
-        [host bringSubviewToFront:self.buttonHostView];
-        if (self.panelOpen && self.panelHostView) {
-            [host bringSubviewToFront:self.panelHostView];
+    } else {
+        UIWindow *host = [self hostWindow];
+        if (host) {
+            parent = host;
+            if (self.buttonHostView.superview != host) {
+                [self.buttonHostView removeFromSuperview];
+                [host addSubview:self.buttonHostView];
+            }
+            self.buttonHostView.frame = host.bounds;
+            if (self.panelOpen && self.panelHostView &&
+                self.panelHostView.superview != host) {
+                [self.panelHostView removeFromSuperview];
+                [host addSubview:self.panelHostView];
+                self.panelHostView.frame = host.bounds;
+            }
         }
     }
 
-    self.buttonHostView.hidden =
-        !gLSEnabled || !gLSShowButton || self.panelOpen || self.capturing;
+    if (parent) {
+        [parent bringSubviewToFront:self.buttonHostView];
+        if (self.panelOpen && self.panelHostView) {
+            [parent bringSubviewToFront:self.panelHostView];
+        }
+    }
+
+    BOOL shouldShow = gLSEnabled && gLSShowButton && !self.panelOpen && !self.capturing;
+    self.buttonHostView.hidden = !shouldShow;
+
+    if (self.tickCount <= 3) {
+        LSLog(@"attach tick=%lu parent=%@ windows=%lu",
+              (unsigned long)self.tickCount,
+              parent ? NSStringFromClass([parent class]) : @"nil",
+              (unsigned long)[self allWindows].count);
+    }
 }
 
 - (CGRect)buttonBounds {
@@ -860,8 +997,11 @@ static UIImage *LSCaptureScreen(void) {
     [self cleanupExpiredEntries];
     self.panelOpen = YES;
 
-    UIWindow *host = [self hostWindow];
-    CGRect bounds = host ? host.bounds : [UIScreen mainScreen].bounds;
+    [self ensureOverlayWindow];
+    UIView *containerParent = self.overlayWindow;
+    if (!containerParent) containerParent = [self hostWindow];
+    CGRect bounds = containerParent ? containerParent.bounds : [UIScreen mainScreen].bounds;
+    LSLog(@"openPanel parent=%@ entries=%lu", containerParent ? NSStringFromClass([containerParent class]) : @"nil", (unsigned long)self.entries.count);
 
     UIView *container = [[UIView alloc] initWithFrame:bounds];
     container.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.45];
@@ -938,10 +1078,10 @@ static UIImage *LSCaptureScreen(void) {
     self.panelHostView = container;
     [self rebuildPanelGrid];
 
-    if (host) {
-        container.frame = host.bounds;
-        [host addSubview:container];
-        [host bringSubviewToFront:container];
+    if (containerParent) {
+        container.frame = containerParent.bounds;
+        [containerParent addSubview:container];
+        [containerParent bringSubviewToFront:container];
     }
     self.buttonHostView.hidden = YES;
 
@@ -1119,6 +1259,7 @@ static void LSOpenPanelRequested(CFNotificationCenterRef center,
         NSString *bundleID = [NSBundle mainBundle].bundleIdentifier;
         if (![bundleID isEqualToString:@"com.apple.springboard"]) return;
 
+        LSLog(@"loaded in %@", bundleID);
         LSReloadPreferences();
         CFNotificationCenterAddObserver(
             CFNotificationCenterGetDarwinNotifyCenter(), NULL,

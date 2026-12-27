@@ -1,6 +1,6 @@
 Package: com.jiboteng.lastscreen
 Name: 回到刚才
-Version: 0.1.1
+Version: 0.1.2
 Architecture: iphoneos-arm64
 Description: 回到刚才 — 记住每个 App 最后的画面（缩小截图只存本机）。点屏幕边的悬浮按钮，就能看到每个 App 上次的样子，点图直接跳回去。支持 iOS 15.0-17.3.1，无根 / 隐根双包。
 Maintainer: 季伯腾
