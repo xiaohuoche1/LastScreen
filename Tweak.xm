@@ -27,11 +27,15 @@ static NSString *LSPrefsFilePath(void) {
 static NSString *LSDataDirectory(void) {
     return LSSTR("/var/mobile/Library/LastScreen");
 }
+static NSString *LSVersionString(void) {
+    return LSSTR("0.1.7");
+}
 static NSString *LSProbeLogPath(void) {
     return LSSTR("/var/mobile/lastscreen-inject.log");
 }
 
 static BOOL gLSEnabled = YES;
+static BOOL gLSCaptureEnabled = YES;
 static BOOL gLSShowButton = YES;
 static BOOL gLSBlurThumbnails = NO;
 static NSTimeInterval gLSCaptureInterval = 5.0;
@@ -104,15 +108,22 @@ static BOOL LSBootGuardAllowsRun(void) {
         NSDictionary *state = [NSDictionary dictionaryWithContentsOfFile:LSBootStatePath()];
         double last = 0.0;
         int count = 0;
+        BOOL sameVersion = NO;
         if ([state isKindOfClass:[NSDictionary class]]) {
-            last = [[state objectForKey:LSSTR("last")] doubleValue];
-            count = [[state objectForKey:LSSTR("count")] intValue];
+            id ver = [state objectForKey:LSSTR("ver")];
+            sameVersion = [ver isKindOfClass:[NSString class]] &&
+                          [ver isEqualToString:LSVersionString()];
+            if (sameVersion) {
+                last = [[state objectForKey:LSSTR("last")] doubleValue];
+                count = [[state objectForKey:LSSTR("count")] intValue];
+            }
         }
         double now = [[NSDate date] timeIntervalSince1970];
         count = (now - last < 60.0) ? count + 1 : 1;
         NSDictionary *next = [NSDictionary dictionaryWithObjectsAndKeys:
             [NSNumber numberWithInt:count], LSSTR("count"),
-            [NSNumber numberWithDouble:now], LSSTR("last"), nil];
+            [NSNumber numberWithDouble:now], LSSTR("last"),
+            LSVersionString(), LSSTR("ver"), nil];
         [next writeToFile:LSBootStatePath() atomically:YES];
         return count <= 2;
     } @catch (__unused NSException *exception) {
@@ -125,7 +136,7 @@ static void LSMarkHealthy(void) {
         NSDictionary *next = [NSDictionary dictionaryWithObjectsAndKeys:
             [NSNumber numberWithInt:0], LSSTR("count"),
             [NSNumber numberWithDouble:[[NSDate date] timeIntervalSince1970]],
-            LSSTR("last"), nil];
+            LSSTR("last"), LSVersionString(), LSSTR("ver"), nil];
         [next writeToFile:LSBootStatePath() atomically:YES];
     } @catch (__unused NSException *exception) {
     }
@@ -181,10 +192,13 @@ static void LSReloadPreferences(void) {
         id interval = LSPrefValue(filePrefs, LSSTR("captureInterval"));
         id retention = LSPrefValue(filePrefs, LSSTR("retentionHours"));
         id excluded = LSPrefValue(filePrefs, LSSTR("excludedBundleIDs"));
+        id captureEnabled = LSPrefValue(filePrefs, LSSTR("captureEnabled"));
 
         gLSEnabled = [enabled isKindOfClass:[NSNumber class]] ? [enabled boolValue] : YES;
         gLSShowButton = [showButton isKindOfClass:[NSNumber class]] ? [showButton boolValue] : YES;
         gLSBlurThumbnails = [blur isKindOfClass:[NSNumber class]] ? [blur boolValue] : NO;
+        gLSCaptureEnabled = [captureEnabled isKindOfClass:[NSNumber class]]
+            ? [captureEnabled boolValue] : YES;
 
         double iv = [interval isKindOfClass:[NSNumber class]] ? [interval doubleValue] : 5.0;
         if (iv < 5.0) iv = 5.0;
@@ -339,6 +353,29 @@ static UIImage *LSCaptureScreen(void) {
 }
 @end
 
+/// 自建覆盖层窗口：只有命中按钮/面板才吃触摸，其余返回 nil 让事件落下去
+@interface LSOverlayWindow : UIWindow
+@end
+
+@implementation LSOverlayWindow
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    @try {
+        NSArray *subviews = [self subviews];
+        NSInteger i = (NSInteger)[subviews count] - 1;
+        for (; i >= 0; i--) {
+            UIView *subview = [subviews objectAtIndex:(NSUInteger)i];
+            if ([subview isHidden] || [subview alpha] < 0.01) continue;
+            CGPoint local = [subview convertPoint:point fromView:self];
+            if (![subview pointInside:local withEvent:event]) continue;
+            UIView *hit = [subview hitTest:local withEvent:event];
+            if (hit) return hit;
+        }
+    } @catch (__unused NSException *exception) {
+    }
+    return nil;
+}
+@end
+
 #pragma mark - 管理器
 
 @interface LSManager : NSObject
@@ -352,6 +389,7 @@ static UIImage *LSCaptureScreen(void) {
 @interface LSManager ()
 @property (nonatomic, strong) NSTimer *timer;
 @property (nonatomic, strong) LSPassthroughView *buttonHostView;
+@property (nonatomic, strong) LSOverlayWindow *overlayWindow;
 @property (nonatomic, strong) UIButton *floatingButton;
 @property (nonatomic, strong) UIView *panelContainer;
 @property (nonatomic, strong) UIScrollView *panelScrollView;
@@ -368,6 +406,8 @@ static UIImage *LSCaptureScreen(void) {
 @property (nonatomic, assign) NSUInteger tickCount;
 @property (nonatomic, assign) BOOL placedButton;
 
+- (void)ensureOverlayWindow;
+- (UIWindowScene *)mainWindowScene;
 - (void)ensureButtonViews;
 - (void)attachOverlays;
 - (CGRect)buttonBounds;
@@ -440,7 +480,7 @@ static UIImage *LSCaptureScreen(void) {
         if (self.tickCount == 30) LSMarkHealthy();
         if (self.tickCount % 5 == 0) [self applyPreferences];
         [self attachOverlays];
-        if (!gLSEnabled || self.panelOpen || self.capturing) return;
+        if (!gLSEnabled || !gLSCaptureEnabled || self.panelOpen || self.capturing) return;
         NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
         if (now - self.lastCaptureAt < gLSCaptureInterval) return;
         self.lastCaptureAt = now;
@@ -511,6 +551,67 @@ static UIImage *LSCaptureScreen(void) {
         best = nil;
     }
     return best;
+}
+
+#pragma mark 覆盖层窗口
+
+- (UIWindowScene *)mainWindowScene {
+    UIWindowScene *fallback = nil;
+    @try {
+        UIScreen *screen = [UIScreen mainScreen];
+        NSArray *scenes = [[[UIApplication sharedApplication] connectedScenes] allObjects];
+        NSUInteger i = 0;
+        for (i = 0; i < [scenes count]; i++) {
+            id scene = [scenes objectAtIndex:i];
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            UIWindowScene *windowScene = (UIWindowScene *)scene;
+            id sceneScreen = [windowScene screen];
+            if (!sceneScreen || sceneScreen != screen) continue;
+            if (!fallback) fallback = windowScene;
+            if ([scene activationState] == UISceneActivationStateForegroundActive) {
+                return windowScene;
+            }
+        }
+    } @catch (__unused NSException *exception) {
+        fallback = nil;
+    }
+    return fallback;
+}
+
+- (BOOL)ensureOverlayWindow {
+    @try {
+        if (self.overlayWindow && [self.overlayWindow windowScene] &&
+            ![self.overlayWindow isHidden]) {
+            return YES;
+        }
+        UIWindowScene *scene = [self mainWindowScene];
+        if (!scene) {
+            LSLog(LSSTR("no main window scene yet"));
+            return NO;
+        }
+        CGRect bounds = [[scene coordinateSpace] bounds];
+        if (bounds.size.width < 1.0 || bounds.size.height < 1.0) {
+            bounds = [[UIScreen mainScreen] bounds];
+        }
+        LSOverlayWindow *window = [[LSOverlayWindow alloc] initWithWindowScene:scene];
+        [window setFrame:bounds];
+        [window setWindowLevel:100.0];
+        [window setBackgroundColor:[UIColor clearColor]];
+        [window setOpaque:NO];
+        [window setHidden:NO];
+        UIViewController *root = [[UIViewController alloc] init];
+        [[root view] setBackgroundColor:[UIColor clearColor]];
+        [[root view] setFrame:bounds];
+        [window setRootViewController:root];
+        self.overlayWindow = window;
+        LSLog(LSSTR("overlay window %.0fx%.0f scene=%@"),
+              bounds.size.width, bounds.size.height,
+              NSStringFromClass([scene class]));
+        return YES;
+    } @catch (__unused NSException *exception) {
+        LSLog(LSSTR("overlay window exception"));
+        return NO;
+    }
 }
 
 #pragma mark 存储
@@ -698,7 +799,11 @@ static id LSCallObject(id target, NSString *selectorName, id argument) {
     self.pendingName = nil;
     self.capturing = NO;
     @try {
+        LSLog(LSSTR("capture begin %@"), bundleID);
         UIImage *screenshot = LSCaptureScreen();
+        LSLog(LSSTR("capture end %@ size=%.0fx%.0f"), bundleID,
+              screenshot ? [screenshot size].width : 0.0,
+              screenshot ? [screenshot size].height : 0.0);
         [self.buttonHostView setHidden:!gLSShowButton];
         if (!bundleID || !screenshot) return;
         if (LSImageIsBlank(screenshot)) {
@@ -777,31 +882,33 @@ static id LSCallObject(id target, NSString *selectorName, id argument) {
 - (void)attachOverlays {
     @try {
         [self ensureButtonViews];
-        UIWindow *host = [self hostWindow];
-        if (host) {
-            if ([self.buttonHostView superview] != host) {
+        BOOL ready = [self ensureOverlayWindow];
+        UIWindow *window = self.overlayWindow;
+        BOOL shouldShow = gLSEnabled && gLSShowButton && !self.panelOpen && !self.capturing;
+
+        if (ready && window) {
+            if ([self.buttonHostView superview] != window) {
                 [self.buttonHostView removeFromSuperview];
-                [host addSubview:self.buttonHostView];
+                [window addSubview:self.buttonHostView];
             }
-            [self.buttonHostView setFrame:[host bounds]];
-            if (self.panelOpen && self.panelContainer &&
-                [self.panelContainer superview] != host) {
-                [self.panelContainer removeFromSuperview];
-                [host addSubview:self.panelContainer];
-                [self.panelContainer setFrame:[host bounds]];
-            }
-            [host bringSubviewToFront:self.buttonHostView];
+            [self.buttonHostView setFrame:[window bounds]];
+            [window bringSubviewToFront:self.buttonHostView];
             if (self.panelOpen && self.panelContainer) {
-                [host bringSubviewToFront:self.panelContainer];
+                if ([self.panelContainer superview] != window) {
+                    [self.panelContainer removeFromSuperview];
+                    [window addSubview:self.panelContainer];
+                }
+                [self.panelContainer setFrame:[window bounds]];
+                [window bringSubviewToFront:self.panelContainer];
             }
         }
-        BOOL shouldShow = gLSEnabled && gLSShowButton && !self.panelOpen && !self.capturing;
         [self.buttonHostView setHidden:!shouldShow];
-        if (self.tickCount <= 2) {
-            LSLog(LSSTR("attach tick=%lu host=%@ windows=%lu"),
+
+        if (self.tickCount <= 3) {
+            LSLog(LSSTR("attach tick=%lu window=%@ ready=%d show=%d"),
                   (unsigned long)self.tickCount,
-                  host ? NSStringFromClass([host class]) : LSSTR("nil"),
-                  (unsigned long)[[self allWindows] count]);
+                  window ? NSStringFromClass([window class]) : LSSTR("nil"),
+                  ready ? 1 : 0, shouldShow ? 1 : 0);
         }
     } @catch (__unused NSException *exception) {
         LSLog(LSSTR("attach exception"));
@@ -888,7 +995,8 @@ static NSString *LSRelativeTime(NSTimeInterval timestamp) {
         [self cleanupExpiredEntries];
         self.panelOpen = YES;
 
-        UIWindow *host = [self hostWindow];
+        [self ensureOverlayWindow];
+        UIWindow *host = self.overlayWindow;
         CGRect bounds = host ? [host bounds] : [[UIScreen mainScreen] bounds];
 
         UIView *container = [[UIView alloc] initWithFrame:bounds];
