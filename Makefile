@@ -15,7 +15,7 @@ TWEAK_NAME = LastScreen
 
 LastScreen_FILES = Tweak.xm
 LastScreen_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-unused-variable
-LastScreen_FRAMEWORKS = UIKit Foundation CoreGraphics QuartzCore IOSurface
+LastScreen_FRAMEWORKS = UIKit Foundation CoreGraphics QuartzCore
 
 ifeq ($(THEOS_PACKAGE_SCHEME),roothide)
 LastScreen_LDFLAGS += -Wl,-rpath,@loader_path/.jbroot/Library/Frameworks \

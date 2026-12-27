@@ -1,7 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
-#import <IOSurface/IOSurface.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import <math.h>
@@ -261,10 +260,68 @@ static UIImage *LSCaptureViaUIKit(void) {
 
 // 方案 2：让渲染服务器把当前显示内容画进 IOSurface，
 // 供 _UICreateScreenUIImage 在新系统被改名或返回空时兜底。
+// IOSurface 是私有框架，没有可用头文件，这里全部运行时解析。
+typedef struct __LSIOSurface *LSIOSurfaceRef;
+
+static LSIOSurfaceRef LSCreateSurface(size_t width, size_t height) {
+    typedef LSIOSurfaceRef (*LSCreateSurfaceFunc)(CFDictionaryRef);
+    static LSCreateSurfaceFunc createSurface;
+    static int looked = 0;
+    if (!looked) {
+        looked = 1;
+        createSurface = (LSCreateSurfaceFunc)dlsym(RTLD_DEFAULT, "IOSurfaceCreate");
+        if (!createSurface) {
+            void *handle = dlopen("/System/Library/PrivateFrameworks/IOSurface.framework/IOSurface",
+                                  RTLD_LAZY);
+            if (handle) {
+                createSurface = (LSCreateSurfaceFunc)dlsym(handle, "IOSurfaceCreate");
+            }
+        }
+    }
+    if (!createSurface) return NULL;
+
+    LSIOSurfaceRef surface = NULL;
+    CFMutableDictionaryRef properties = CFDictionaryCreateMutable(
+        NULL, 6, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (!properties) return NULL;
+    CFNumberRef widthValue = CFNumberCreate(NULL, kCFNumberSInt64Type, &width);
+    CFNumberRef heightValue = CFNumberCreate(NULL, kCFNumberSInt64Type, &height);
+    int64_t bytesPerElement = 4;
+    int64_t bytesPerRow = (int64_t)(width * 4);
+    int64_t allocSize = (int64_t)(width * height * 4);
+    CFNumberRef elementValue = CFNumberCreate(NULL, kCFNumberSInt64Type, &bytesPerElement);
+    CFNumberRef rowValue = CFNumberCreate(NULL, kCFNumberSInt64Type, &bytesPerRow);
+    CFNumberRef sizeValue = CFNumberCreate(NULL, kCFNumberSInt64Type, &allocSize);
+    uint32_t pixelFormat = 0x42475241; // 'BGRA'
+    CFNumberRef formatValue = CFNumberCreate(NULL, kCFNumberSInt32Type, &pixelFormat);
+
+    if (widthValue) CFDictionarySetValue(properties, CFSTR("IOSurfaceWidth"), widthValue);
+    if (heightValue) CFDictionarySetValue(properties, CFSTR("IOSurfaceHeight"), heightValue);
+    if (elementValue) CFDictionarySetValue(properties, CFSTR("IOSurfaceBytesPerElement"), elementValue);
+    if (rowValue) CFDictionarySetValue(properties, CFSTR("IOSurfaceBytesPerRow"), rowValue);
+    if (sizeValue) CFDictionarySetValue(properties, CFSTR("IOSurfaceAllocSize"), sizeValue);
+    if (formatValue) CFDictionarySetValue(properties, CFSTR("IOSurfacePixelFormat"), formatValue);
+
+    @try {
+        surface = createSurface(properties);
+    } @catch (__unused NSException *exception) {
+        surface = NULL;
+    }
+
+    if (widthValue) CFRelease(widthValue);
+    if (heightValue) CFRelease(heightValue);
+    if (elementValue) CFRelease(elementValue);
+    if (rowValue) CFRelease(rowValue);
+    if (sizeValue) CFRelease(sizeValue);
+    if (formatValue) CFRelease(formatValue);
+    CFRelease(properties);
+    return surface;
+}
+
 static UIImage *LSCaptureViaRenderServer(void) {
-    typedef int (*LSRenderDisplayFunc)(unsigned int, CFStringRef, IOSurfaceRef,
+    typedef int (*LSRenderDisplayFunc)(unsigned int, CFStringRef, LSIOSurfaceRef,
                                        int, int);
-    typedef CGImageRef (*LSCreateImageFunc)(IOSurfaceRef, CFDictionaryRef, int);
+    typedef CGImageRef (*LSCreateImageFunc)(LSIOSurfaceRef, CFDictionaryRef, int);
     static LSRenderDisplayFunc renderDisplay;
     static LSCreateImageFunc createImage;
     static int looked = 0;
@@ -284,33 +341,23 @@ static UIImage *LSCaptureViaRenderServer(void) {
     size_t height = (size_t)llround(points.height * screenScale);
     if (width < 2 || height < 2 || width > 8192 || height > 8192) return nil;
 
-    IOSurfaceRef surface = NULL;
-    CGImageRef cgImage = NULL;
     UIImage *image = nil;
+    LSIOSurfaceRef surface = LSCreateSurface(width, height);
+    if (!surface) return nil;
+    CGImageRef cgImage = NULL;
     @try {
-        NSDictionary *properties = @{
-            (__bridge NSString *)kIOSurfaceWidth: @(width),
-            (__bridge NSString *)kIOSurfaceHeight: @(height),
-            (__bridge NSString *)kIOSurfaceBytesPerElement: @(4),
-            (__bridge NSString *)kIOSurfaceBytesPerRow: @(width * 4),
-            (__bridge NSString *)kIOSurfaceAllocSize: @(width * height * 4),
-            (__bridge NSString *)kIOSurfacePixelFormat: @(0x42475241), // 'BGRA'
-        };
-        surface = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
-        if (surface) {
-            renderDisplay(0, CFSTR("LCD"), surface, 0, 0);
-            cgImage = createImage(surface, NULL, 1);
-            if (cgImage) {
-                image = [UIImage imageWithCGImage:cgImage
-                                            scale:screenScale
-                                      orientation:UIImageOrientationUp];
-            }
+        renderDisplay(0, CFSTR("LCD"), surface, 0, 0);
+        cgImage = createImage(surface, NULL, 1);
+        if (cgImage) {
+            image = [UIImage imageWithCGImage:cgImage
+                                        scale:screenScale
+                                  orientation:UIImageOrientationUp];
         }
     } @catch (__unused NSException *exception) {
         image = nil;
     }
     if (cgImage) CGImageRelease(cgImage);
-    if (surface) CFRelease(surface);
+    CFRelease((CFTypeRef)surface);
     return image;
 }
 
