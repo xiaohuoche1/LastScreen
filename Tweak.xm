@@ -412,11 +412,22 @@ static UIImage *LSCaptureViaRenderServer(void) {
 }
 
 static UIImage *LSCaptureScreen(void) {
-    UIImage *image = LSCaptureViaUIKit();
-    if (image && !LSImageIsBlank(image)) return image;
-    UIImage *fallback = LSCaptureViaRenderServer();
-    if (fallback && !LSImageIsBlank(fallback)) return fallback;
-    return nil;
+    // 只用 UIKit 私有截屏。IOSurface + CARenderServerRenderDisplay 那条路
+    // 一旦参数或时机不对会让 SpringBoard 直接崩溃（表现为无限注销），
+    // 拿不到画面就跳过这一帧，宁可少记一次也不要拖死桌面。
+    UIImage *image = nil;
+    @try {
+        image = LSCaptureViaUIKit();
+    } @catch (__unused NSException *exception) {
+        image = nil;
+    }
+    if (!image) return nil;
+    @try {
+        if (LSImageIsBlank(image)) return nil;
+    } @catch (__unused NSException *exception) {
+        return nil;
+    }
+    return image;
 }
 
 #pragma mark - Passthrough overlay view (只有按钮吃触摸)
@@ -534,6 +545,7 @@ static NSString *LSStampedLine(NSString *text) {
 }
 
 - (void)start {
+    @try {
     LSEnsureDataDirectory();
     [self loadEntries];
     [self cleanupExpiredEntries];
@@ -549,6 +561,9 @@ static NSString *LSStampedLine(NSString *text) {
                 userInfo:nil
                  repeats:YES];
     [[NSRunLoop mainRunLoop] addTimer:self.timer forMode:NSRunLoopCommonModes];
+    } @catch (NSException *exception) {
+        LSLog(@"start exception: %@", exception.reason);
+    }
 }
 
 #pragma mark Host window
@@ -624,6 +639,12 @@ static NSString *LSStampedLine(NSString *text) {
 
 /// 自建一层透明窗口挂在 SpringBoard 的场景上：层级盖过 App，但按钮之外不挡触摸
 - (BOOL)ensureOverlayWindow {
+    // 自建 UIWindow 在 SpringBoard 里不显示、还可能把桌面搞崩，
+    // 统一走「挂到宿主窗口」，这里直接返回 NO。
+    return NO;
+}
+
+- (BOOL)ls_unusedEnsureOverlayWindow {
     if (self.overlayWindow && self.overlayWindow.windowScene &&
         !self.overlayWindow.hidden) {
         return YES;
@@ -787,14 +808,20 @@ static NSString *LSStampedLine(NSString *text) {
 #pragma mark Capture
 
 - (void)tick {
-    self.tickCount += 1;
-    if (self.tickCount % 3 == 0) [self applyPreferences];
-    [self attachOverlays];
-    if (!gLSEnabled || self.panelOpen || self.capturing) return;
-    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
-    if (now - self.lastCaptureAt < gLSCaptureInterval) return;
-    self.lastCaptureAt = now;
-    [self captureCurrentScreen];
+    @try {
+        self.tickCount += 1;
+        if (self.tickCount % 3 == 0) [self applyPreferences];
+        [self attachOverlays];
+        if (!gLSEnabled || self.panelOpen || self.capturing) return;
+        // 启动后头几秒不截图，等桌面完全就绪
+        if (self.tickCount < 6) return;
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        if (now - self.lastCaptureAt < gLSCaptureInterval) return;
+        self.lastCaptureAt = now;
+        [self captureCurrentScreen];
+    } @catch (NSException *exception) {
+        LSLog(@"tick exception: %@", exception.reason);
+    }
 }
 
 - (void)captureCurrentScreen {
@@ -818,6 +845,7 @@ static NSString *LSStampedLine(NSString *text) {
 }
 
 - (void)performCapture {
+    @try {
     NSString *bundleID = self.pendingBundleID;
     NSString *name = self.pendingName;
     self.pendingBundleID = nil;
@@ -853,6 +881,10 @@ static NSString *LSStampedLine(NSString *text) {
     } mutableCopy];
     [self cleanupExpiredEntries];
     [self saveEntries];
+    } @catch (NSException *exception) {
+        self.capturing = NO;
+        LSLog(@"capture exception: %@", exception.reason);
+    }
 }
 
 #pragma mark Floating button
@@ -1268,7 +1300,11 @@ static void LSPreferencesChanged(CFNotificationCenterRef center,
                                  const void *object,
                                  CFDictionaryRef userInfo) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        [[LSManager sharedManager] applyPreferences];
+        @try {
+            [[LSManager sharedManager] applyPreferences];
+        } @catch (NSException *exception) {
+            LSLog(@"prefs exception: %@", exception.reason);
+        }
     });
 }
 
@@ -1278,11 +1314,16 @@ static void LSOpenPanelRequested(CFNotificationCenterRef center,
                                  const void *object,
                                  CFDictionaryRef userInfo) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        [[LSManager sharedManager] openPanel];
+        @try {
+            [[LSManager sharedManager] openPanel];
+        } @catch (NSException *exception) {
+            LSLog(@"openPanel exception: %@", exception.reason);
+        }
     });
 }
 
 %ctor {
+    @try {
     @autoreleasepool {
         NSString *bundleID = [NSBundle mainBundle].bundleIdentifier;
         if (![bundleID length]) bundleID = @"unknown";
@@ -1294,6 +1335,13 @@ static void LSOpenPanelRequested(CFNotificationCenterRef center,
         LSAppendLine(@"/var/mobile/lastscreen-inject.log", probe);
         LSLog(@"%@", [probe stringByTrimmingCharactersInSet:
                       [NSCharacterSet whitespaceAndNewlineCharacterSet]]);
+
+        // 手动停用开关：存在这个空文件就什么都不做（出事时不用卸载插件）
+        if ([[NSFileManager defaultManager]
+                fileExistsAtPath:@"/var/mobile/Library/LastScreen/disable"]) {
+            LSLog(@"disabled by flag file");
+            return;
+        }
 
         if (![bundleID isEqualToString:@"com.apple.springboard"]) return;
 
@@ -1310,7 +1358,14 @@ static void LSOpenPanelRequested(CFNotificationCenterRef center,
             CFNotificationSuspensionBehaviorDeliverImmediately);
 
         dispatch_async(dispatch_get_main_queue(), ^{
-            [[LSManager sharedManager] start];
+            @try {
+                [[LSManager sharedManager] start];
+            } @catch (NSException *exception) {
+                LSLog(@"start dispatch exception: %@", exception.reason);
+            }
         });
+    }
+    } @catch (NSException *exception) {
+        LSLog(@"ctor exception: %@", exception.reason);
     }
 }
