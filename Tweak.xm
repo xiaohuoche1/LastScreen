@@ -406,7 +406,7 @@ static UIImage *LSCaptureScreen(void) {
 @property (nonatomic, assign) NSUInteger tickCount;
 @property (nonatomic, assign) BOOL placedButton;
 
-- (void)ensureOverlayWindow;
+- (BOOL)ensureOverlayWindow;
 - (UIWindowScene *)mainWindowScene;
 - (void)ensureButtonViews;
 - (void)attachOverlays;
