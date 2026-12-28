@@ -1,4 +1,4 @@
-// 回到刚才（LastScreen）0.1.6
+// 回到刚才（LastScreen）0.1.9
 //
 // 这一版的原则：宁可什么都不显示，也不能把 SpringBoard 带走。
 //  - 不用 block（全部 dispatch_*_f / target-action / NSTimer）
@@ -28,7 +28,7 @@ static NSString *LSDataDirectory(void) {
     return LSSTR("/var/mobile/Library/LastScreen");
 }
 static NSString *LSVersionString(void) {
-    return LSSTR("0.1.7");
+    return LSSTR("0.1.9");
 }
 static NSString *LSProbeLogPath(void) {
     return LSSTR("/var/mobile/lastscreen-inject.log");
@@ -45,6 +45,9 @@ static NSSet *gLSExcluded = nil;
 
 static void LSEnsureDataDirectory(void);
 static NSString *LSSafeFileName(NSString *bundleID);
+static void LSCaptureWorker(void *context);
+static void LSApplyCaptureResult(void *context);
+static void LSForceCaptureOff(void);
 
 #pragma mark - 日志
 
@@ -97,6 +100,8 @@ static NSString *LSBootStatePath(void) {
     return [LSDataDirectory() stringByAppendingPathComponent:LSSTR("boot.plist")];
 }
 
+static int gLSBootStreak = 0;
+
 static BOOL LSBootGuardAllowsRun(void) {
     @try {
         NSFileManager *manager = [NSFileManager defaultManager];
@@ -125,6 +130,7 @@ static BOOL LSBootGuardAllowsRun(void) {
             [NSNumber numberWithDouble:now], LSSTR("last"),
             LSVersionString(), LSSTR("ver"), nil];
         [next writeToFile:LSBootStatePath() atomically:YES];
+        gLSBootStreak = count;
         return count <= 2;
     } @catch (__unused NSException *exception) {
         return YES;
@@ -868,42 +874,17 @@ static id LSCallObject(id target, NSString *selectorName, id argument) {
     self.pendingName = nil;
     self.capturing = NO;
     @try {
-        LSLog(LSSTR("capture begin %@"), bundleID);
         UIImage *screenshot = LSCaptureScreen();
         LSLog(LSSTR("capture end %@ size=%.0fx%.0f"), bundleID,
               screenshot ? [screenshot size].width : 0.0,
               screenshot ? [screenshot size].height : 0.0);
         [self.buttonHostView setHidden:!gLSShowButton];
         if (!bundleID || !screenshot) return;
-        if (LSImageIsBlank(screenshot)) {
-            LSLog(LSSTR("blank frame for %@"), bundleID);
-            return;
-        }
-        if ([gLSExcluded containsObject:bundleID]) return;
-
-        UIImage *thumb = LSDownscale(screenshot, 360.0);
-        if (!thumb) return;
-        NSData *jpeg = UIImageJPEGRepresentation(thumb, 0.6);
-        if (![jpeg length]) return;
-
-        NSNumber *hash = [NSNumber numberWithUnsignedInteger:[jpeg hash]];
-        NSDictionary *old = [self.entries objectForKey:bundleID];
-        if (old && [[self.lastHashes objectForKey:bundleID] isEqual:hash]) return;
-        [self.lastHashes setObject:hash forKey:bundleID];
-
-        LSEnsureDataDirectory();
-        NSString *file = LSSafeFileName(bundleID);
-        NSString *path = [LSDataDirectory() stringByAppendingPathComponent:file];
-        if (![jpeg writeToFile:path atomically:YES]) return;
-        NSDictionary *entry = [NSDictionary dictionaryWithObjectsAndKeys:
-            name ? name : bundleID, LSSTR("name"),
-            file, LSSTR("file"),
-            [NSNumber numberWithDouble:[[NSDate date] timeIntervalSince1970]], LSSTR("timestamp"),
-            nil];
-        [self.entries setObject:entry forKey:bundleID];
-        [self cleanupExpiredEntries];
-        [self saveEntries];
-        LSLog(LSSTR("saved %@"), bundleID);
+        NSDictionary *job = [[NSDictionary alloc] initWithObjectsAndKeys:
+            screenshot, LSSTR("shot"),
+            bundleID, LSSTR("bundle"),
+            name ? name : bundleID, LSSTR("name"), nil];
+        dispatch_async_f(LSCaptureQueue(), (void *)CFBridgingRetain(job), LSCaptureWorker);
     } @catch (__unused NSException *exception) {
         LSLog(LSSTR("capture exception"));
     }
@@ -1060,10 +1041,14 @@ static NSString *LSRelativeTime(NSTimeInterval timestamp) {
             [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(backgroundTapped:)];
         [container addGestureRecognizer:tap];
 
-        CGFloat cardTop = 70.0;
+        CGFloat screenW = CGRectGetWidth(bounds);
+        CGFloat screenH = CGRectGetHeight(bounds);
+        CGFloat cardW = screenW * 0.84;
+        if (cardW > 344.0) cardW = 344.0;
+        CGFloat cardH = screenH * 0.54;
+        if (cardH > 480.0) cardH = 480.0;
         UIView *card = [[UIView alloc] initWithFrame:CGRectMake(
-            16.0, cardTop, CGRectGetWidth(bounds) - 32.0,
-            CGRectGetHeight(bounds) - cardTop - 40.0)];
+            (screenW - cardW) / 2.0, (screenH - cardH) / 2.0, cardW, cardH)];
         [card setBackgroundColor:[UIColor systemBackgroundColor]];
         [[card layer] setCornerRadius:24.0];
         [card setClipsToBounds:YES];
@@ -1230,12 +1215,9 @@ static NSString *LSRelativeTime(NSTimeInterval timestamp) {
         if (index < 0 || (NSUInteger)index >= [self.panelEntries count]) return;
         NSString *bundleID = [[self.panelEntries objectAtIndex:(NSUInteger)index]
                               objectForKey:LSSTR("bundleID")];
-        [self closePanel];
-        [NSObject cancelPreviousPerformRequestsWithTarget:self
-                                                 selector:@selector(openAppPending)
-                                                   object:nil];
         self.pendingBundleID = bundleID;
-        [self performSelector:@selector(openAppPending) withObject:nil afterDelay:0.2];
+        [self closePanel];
+        [self openAppPending];
     } @catch (__unused NSException *exception) {
     }
 }
@@ -1332,6 +1314,91 @@ static void LSEnsureDataDirectory(void) {
 
 #pragma mark - 入口
 
+static dispatch_queue_t LSCaptureQueue(void) {
+    static dispatch_queue_t queue = NULL;
+    if (!queue) {
+        queue = dispatch_queue_create("com.jiboteng.lastscreen.capture", DISPATCH_QUEUE_SERIAL);
+    }
+    return queue;
+}
+
+// 后台：判黑、缩放、JPEG、写盘都在这里做，主线程只负责收结果
+static void LSCaptureWorker(void *context) {
+    @autoreleasepool {
+        NSDictionary *job = (NSDictionary *)CFBridgingRelease(context);
+        UIImage *shot = [job objectForKey:LSSTR("shot")];
+        NSString *bundleID = [job objectForKey:LSSTR("bundle")];
+        NSString *name = [job objectForKey:LSSTR("name")];
+        if (![shot isKindOfClass:[UIImage class]] || ![bundleID length]) return;
+        LSLog(LSSTR("cap work %@"), bundleID);
+        if (LSImageIsBlank(shot)) {
+            LSLog(LSSTR("blank frame for %@"), bundleID);
+            return;
+        }
+        if ([gLSExcluded containsObject:bundleID]) return;
+        UIImage *thumb = LSDownscale(shot, 360.0);
+        if (!thumb) return;
+        NSData *jpeg = UIImageJPEGRepresentation(thumb, 0.6);
+        if (![jpeg length]) return;
+        LSEnsureDataDirectory();
+        NSString *file = LSSafeFileName(bundleID);
+        NSString *path = [LSDataDirectory() stringByAppendingPathComponent:file];
+        if (![jpeg writeToFile:path atomically:YES]) {
+            LSLog(LSSTR("cap write failed %@"), bundleID);
+            return;
+        }
+        NSDictionary *result = [[NSDictionary alloc] initWithObjectsAndKeys:
+            bundleID, LSSTR("bundle"), name ? name : bundleID, LSSTR("name"),
+            file, LSSTR("file"), nil];
+        dispatch_async_f(dispatch_get_main_queue(), (void *)CFBridgingRetain(result),
+                         LSApplyCaptureResult);
+    }
+}
+
+static void LSApplyCaptureResult(void *context) {
+    NSDictionary *result = (NSDictionary *)CFBridgingRelease(context);
+    @try {
+        LSManager *manager = [LSManager sharedManager];
+        NSString *bundleID = [result objectForKey:LSSTR("bundle")];
+        NSString *file = [result objectForKey:LSSTR("file")];
+        if (![bundleID length] || ![file length]) return;
+        if ([manager.entries objectForKey:bundleID] == nil) {
+            NSString *path = [LSDataDirectory() stringByAppendingPathComponent:file];
+            NSDictionary *attrs = [[NSFileManager defaultManager]
+                attributesOfItemAtPath:path error:nil];
+            if (![[attrs objectForKey:NSFileSize] isKindOfClass:[NSNumber class]]) return;
+        }
+        NSDictionary *entry = [NSDictionary dictionaryWithObjectsAndKeys:
+            [result objectForKey:LSSTR("name")], LSSTR("name"),
+            file, LSSTR("file"),
+            [NSNumber numberWithDouble:[[NSDate date] timeIntervalSince1970]], LSSTR("timestamp"),
+            nil];
+        [manager.entries setObject:entry forKey:bundleID];
+        [manager cleanupExpiredEntries];
+        [manager saveEntries];
+        LSLog(LSSTR("saved %@"), bundleID);
+    } @catch (__unused NSException *exception) {
+        LSLog(LSSTR("apply exception"));
+    }
+}
+
+static void LSForceCaptureOff(void) {
+    @try {
+        CFPreferencesSetAppValue((__bridge CFStringRef)LSSTR("captureEnabled"),
+                                 kCFBooleanFalse,
+                                 (__bridge CFStringRef)LSDomain());
+        CFPreferencesAppSynchronize((__bridge CFStringRef)LSDomain());
+        NSMutableDictionary *prefs = [NSMutableDictionary dictionaryWithContentsOfFile:
+            LSPrefsFilePath()];
+        if (![prefs isKindOfClass:[NSMutableDictionary class]]) prefs = [NSMutableDictionary dictionary];
+        [prefs setObject:[NSNumber numberWithBool:NO] forKey:LSSTR("captureEnabled")];
+        [prefs writeToFile:LSPrefsFilePath() atomically:YES];
+        gLSCaptureEnabled = NO;
+        LSLog(LSSTR("auto capture off after repeated crashes"));
+    } @catch (__unused NSException *exception) {
+    }
+}
+
 static void LSStartMain(void *context) {
     @try {
         [[LSManager sharedManager] start];
@@ -1392,6 +1459,9 @@ static CFStringRef LSCFString(const char *text) {
         }
 
         LSReloadPreferences();
+        if (gLSBootStreak >= 2 && gLSCaptureEnabled) {
+            LSForceCaptureOff();
+        }
 
         static CFStringRef prefsName;
         static CFStringRef openName;
