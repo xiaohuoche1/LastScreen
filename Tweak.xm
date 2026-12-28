@@ -989,7 +989,6 @@ static id LSCallObject(id target, NSString *selectorName, id argument) {
         CGPoint translation = [pan translationInView:self.overlayWindow];
         [pan setTranslation:CGPointZero inView:self.overlayWindow];
         CGRect screen = [self screenBounds];
-        if ([window windowLevel] > 200.0) [window setWindowLevel:100.0];
         CGFloat side = 58.0;
         CGPoint center = self.buttonCenter;
         center.x += translation.x;
