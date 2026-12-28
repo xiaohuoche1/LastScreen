@@ -1,4 +1,4 @@
-// 回到刚才（LastScreen）0.1.12
+// 回到刚才（LastScreen）0.1.14
 //
 // 这一版的原则：宁可什么都不显示，也不能把 SpringBoard 带走。
 //  - 不用 block（全部 dispatch_*_f / target-action / NSTimer）
@@ -28,7 +28,7 @@ static NSString *LSDataDirectory(void) {
     return LSSTR("/var/mobile/Library/LastScreen");
 }
 static NSString *LSVersionString(void) {
-    return LSSTR("0.1.12");
+    return LSSTR("0.1.14");
 }
 static NSString *LSProbeLogPath(void) {
     return LSSTR("/var/mobile/lastscreen-inject.log");
@@ -44,6 +44,7 @@ static NSSet *gLSExcluded = nil;
 
 
 static void LSEnsureDataDirectory(void);
+static BOOL LSLaunchViaFrontBoard(NSString *bundleID);
 static NSString *LSSafeFileName(NSString *bundleID);
 static dispatch_queue_t LSCaptureQueue(void);
 static void LSCaptureWorker(void *context);
@@ -207,9 +208,9 @@ static void LSReloadPreferences(void) {
         gLSCaptureEnabled = [captureEnabled isKindOfClass:[NSNumber class]]
             ? [captureEnabled boolValue] : YES;
 
-        double iv = [interval isKindOfClass:[NSNumber class]] ? [interval doubleValue] : 5.0;
-        if (iv < 5.0) iv = 5.0;
-        if (iv > 15.0) iv = 15.0;
+        double iv = [interval isKindOfClass:[NSNumber class]] ? [interval doubleValue] : 10.0;
+        if (iv < 10.0) iv = 10.0;
+        if (iv > 20.0) iv = 20.0;
         gLSCaptureInterval = iv;
 
         double rv = [retention isKindOfClass:[NSNumber class]] ? [retention doubleValue] : 24.0;
@@ -490,9 +491,10 @@ static UIImage *LSCaptureScreen(void) {
     @try {
         self.tickCount = self.tickCount + 1;
         if (self.tickCount == 30) LSMarkHealthy();
-        if (self.tickCount % 5 == 0) [self applyPreferences];
+        if (self.tickCount == 20 || self.tickCount % 30 == 0) [self applyPreferences];
         [self attachOverlays];
         if (!gLSEnabled || !gLSCaptureEnabled || self.panelOpen || self.capturing) return;
+        if (self.tickCount < 20) return;
         NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
         if (now - self.lastCaptureAt < gLSCaptureInterval) return;
         self.lastCaptureAt = now;
@@ -662,8 +664,10 @@ static UIImage *LSCaptureScreen(void) {
         center.y = MIN(MAX(center.y, side / 2.0 + 10.0), CGRectGetHeight(screen) - side / 2.0);
         self.buttonCenter = center;
         CGRect frame = CGRectMake(center.x - side / 2.0, center.y - side / 2.0, side, side);
-        [window setFrame:frame];
-        if (root) [[root view] setFrame:CGRectMake(0, 0, side, side)];
+        if (!CGRectEqualToRect([window frame], frame)) {
+            [window setFrame:frame];
+            if (root) [[root view] setFrame:CGRectMake(0, 0, side, side)];
+        }
         if (self.buttonHostView) {
             [self.buttonHostView setFrame:CGRectMake(0, 0, side, side)];
             if ([self.buttonHostView superview] != window) {
@@ -1228,8 +1232,9 @@ static NSString *LSRelativeTime(NSTimeInterval timestamp) {
         NSString *bundleID = [[self.panelEntries objectAtIndex:(NSUInteger)index]
                               objectForKey:LSSTR("bundleID")];
         self.pendingBundleID = bundleID;
+        LSLog(LSSTR("tap %@"), bundleID);
         [self hidePanelFast];
-        [self performSelector:@selector(openAppPending) withObject:nil afterDelay:0.01];
+        [self openAppPending];
     } @catch (__unused NSException *exception) {
     }
 }
@@ -1246,9 +1251,13 @@ static NSString *LSRelativeTime(NSTimeInterval timestamp) {
             [self.overlayWindow setHidden:YES];
         }
         LSLog(LSSTR("open start %@"), bundleID);
-        Class workspaceClass = NSClassFromString(LSSTR("LSApplicationWorkspace"));
-        id workspace = LSCallObject(workspaceClass, LSSTR("defaultWorkspace"), nil);
-        LSCallObject(workspace, LSSTR("openApplicationWithBundleID:"), bundleID);
+        BOOL viaFrontBoard = LSLaunchViaFrontBoard(bundleID);
+        LSLog(LSSTR("open frontboard=%d %@"), viaFrontBoard ? 1 : 0, bundleID);
+        if (!viaFrontBoard) {
+            Class workspaceClass = NSClassFromString(LSSTR("LSApplicationWorkspace"));
+            id workspace = LSCallObject(workspaceClass, LSSTR("defaultWorkspace"), nil);
+            LSCallObject(workspace, LSSTR("openApplicationWithBundleID:"), bundleID);
+        }
         LSLog(LSSTR("open dispatched %@"), bundleID);
         [self performSelector:@selector(restartTimer) withObject:nil afterDelay:3.0];
     } @catch (__unused NSException *exception) {
@@ -1358,6 +1367,28 @@ static void LSEnsureDataDirectory(void) {
 }
 
 #pragma mark - 入口
+
+// SpringBoard 里同步调用 openApplicationWithBundleID: 会把主线程堵住十秒然后被 watchdog 杀掉，
+// 所以优先走 FrontBoard（FBSSystemService）的异步 open，失败再回落到旧 API。
+static BOOL LSLaunchViaFrontBoard(NSString *bundleID) {
+    @try {
+        Class serviceClass = NSClassFromString(LSSTR("FBSSystemService"));
+        if (!serviceClass) return NO;
+        SEL sharedSelector = NSSelectorFromString(LSSTR("sharedService"));
+        if (![serviceClass respondsToSelector:sharedSelector]) return NO;
+        id service = ((id (*)(id, SEL))[serviceClass methodForSelector:sharedSelector])
+            (serviceClass, sharedSelector);
+        if (!service) return NO;
+        SEL openSelector = NSSelectorFromString(LSSTR("openApplication:options:withResult:"));
+        if (![service respondsToSelector:openSelector]) return NO;
+        NSDictionary *options = [NSDictionary dictionary];
+        ((void (*)(id, SEL, id, id, id))[service methodForSelector:openSelector])
+            (service, openSelector, bundleID, options, nil);
+        return YES;
+    } @catch (__unused NSException *exception) {
+        return NO;
+    }
+}
 
 static dispatch_queue_t LSCaptureQueue(void) {
     static dispatch_queue_t queue = NULL;
