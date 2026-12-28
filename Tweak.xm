@@ -405,9 +405,12 @@ static UIImage *LSCaptureScreen(void) {
 @property (nonatomic, copy) NSString *pendingName;
 @property (nonatomic, assign) NSUInteger tickCount;
 @property (nonatomic, assign) BOOL placedButton;
+@property (nonatomic, assign) CGPoint buttonCenter;
 
 - (BOOL)ensureOverlayWindow;
 - (UIWindowScene *)mainWindowScene;
+- (CGRect)screenBounds;
+- (void)layoutOverlay;
 - (void)ensureButtonViews;
 - (void)attachOverlays;
 - (CGRect)buttonBounds;
@@ -564,6 +567,9 @@ static UIImage *LSCaptureScreen(void) {
         for (i = 0; i < [scenes count]; i++) {
             id scene = [scenes objectAtIndex:i];
             if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            NSString *sceneName = NSStringFromClass([scene class]);
+            if ([sceneName rangeOfString:LSSTR("Aperture")].location != NSNotFound) continue;
+            if ([sceneName rangeOfString:LSSTR("Curtain")].location != NSNotFound) continue;
             UIWindowScene *windowScene = (UIWindowScene *)scene;
             id sceneScreen = [windowScene screen];
             if (!sceneScreen || sceneScreen != screen) continue;
@@ -589,28 +595,77 @@ static UIImage *LSCaptureScreen(void) {
             LSLog(LSSTR("no main window scene yet"));
             return NO;
         }
-        CGRect bounds = [[scene coordinateSpace] bounds];
-        if (bounds.size.width < 1.0 || bounds.size.height < 1.0) {
-            bounds = [[UIScreen mainScreen] bounds];
-        }
         LSOverlayWindow *window = [[LSOverlayWindow alloc] initWithWindowScene:scene];
-        [window setFrame:bounds];
         [window setWindowLevel:100.0];
         [window setBackgroundColor:[UIColor clearColor]];
         [window setOpaque:NO];
         [window setHidden:NO];
         UIViewController *root = [[UIViewController alloc] init];
         [[root view] setBackgroundColor:[UIColor clearColor]];
-        [[root view] setFrame:bounds];
         [window setRootViewController:root];
         self.overlayWindow = window;
-        LSLog(LSSTR("overlay window %.0fx%.0f scene=%@"),
-              bounds.size.width, bounds.size.height,
-              NSStringFromClass([scene class]));
+        [self layoutOverlay];
+        LSLog(LSSTR("overlay window scene=%@ frame=%@"),
+              NSStringFromClass([scene class]), NSStringFromCGRect([window frame]));
         return YES;
     } @catch (__unused NSException *exception) {
         LSLog(LSSTR("overlay window exception"));
         return NO;
+    }
+}
+
+- (CGRect)screenBounds {
+    CGRect bounds = [[UIScreen mainScreen] bounds];
+    if (CGRectGetWidth(bounds) < 1.0 || CGRectGetHeight(bounds) < 1.0) {
+        UIWindowScene *scene = [self mainWindowScene];
+        if (scene) bounds = [[scene coordinateSpace] bounds];
+    }
+    return bounds;
+}
+
+/// 关键：窗口平时只有按钮那么大，不做全屏，屏幕其余位置的触摸才不会被吞掉
+- (void)layoutOverlay {
+    @try {
+        UIWindow *window = self.overlayWindow;
+        if (!window) return;
+        CGRect screen = [self screenBounds];
+        if (CGRectGetWidth(screen) < 1.0) return;
+        UIViewController *root = [window rootViewController];
+        if (self.panelOpen && self.panelContainer) {
+            [window setFrame:screen];
+            if (root) [[root view] setFrame:screen];
+            if ([self.panelContainer superview] != window) {
+                [self.panelContainer removeFromSuperview];
+                [window addSubview:self.panelContainer];
+            }
+            [self.panelContainer setFrame:screen];
+            [window bringSubviewToFront:self.panelContainer];
+            return;
+        }
+        if (self.panelContainer && [self.panelContainer superview]) {
+            [self.panelContainer removeFromSuperview];
+        }
+        CGFloat side = 58.0;
+        CGPoint center = self.buttonCenter;
+        center.x = MIN(MAX(center.x, side / 2.0), CGRectGetWidth(screen) - side / 2.0);
+        center.y = MIN(MAX(center.y, side / 2.0 + 10.0), CGRectGetHeight(screen) - side / 2.0);
+        self.buttonCenter = center;
+        CGRect frame = CGRectMake(center.x - side / 2.0, center.y - side / 2.0, side, side);
+        [window setFrame:frame];
+        if (root) [[root view] setFrame:CGRectMake(0, 0, side, side)];
+        if (self.buttonHostView) {
+            [self.buttonHostView setFrame:CGRectMake(0, 0, side, side)];
+            if ([self.buttonHostView superview] != window) {
+                [self.buttonHostView removeFromSuperview];
+                [window addSubview:self.buttonHostView];
+            }
+            [window bringSubviewToFront:self.buttonHostView];
+        }
+        if (self.floatingButton) {
+            [self.floatingButton setCenter:CGPointMake(side / 2.0, side / 2.0)];
+        }
+    } @catch (__unused NSException *exception) {
+        LSLog(LSSTR("layout exception"));
     }
 }
 
@@ -773,11 +828,25 @@ static id LSCallObject(id target, NSString *selectorName, id argument) {
 
 - (void)captureCurrentScreen {
     @try {
-        if (LSIsLocked()) return;
+        BOOL verbose = self.tickCount <= 12;
+        if (LSIsLocked()) {
+            if (verbose) LSLog(LSSTR("capture skip locked"));
+            return;
+        }
         NSString *bundleID = [self frontmostBundleID];
-        if (![bundleID length]) return;
-        if ([bundleID isEqualToString:LSSTR("com.apple.springboard")]) return;
-        if ([gLSExcluded containsObject:bundleID]) return;
+        if (![bundleID length]) {
+            if (verbose) LSLog(LSSTR("capture skip no-bundle"));
+            return;
+        }
+        if ([bundleID isEqualToString:LSSTR("com.apple.springboard")]) {
+            if (verbose) LSLog(LSSTR("capture skip springboard"));
+            return;
+        }
+        if ([gLSExcluded containsObject:bundleID]) {
+            if (verbose) LSLog(LSSTR("capture skip excluded %@"), bundleID);
+            return;
+        }
+        LSLog(LSSTR("capture start %@"), bundleID);
 
         self.capturing = YES;
         self.pendingBundleID = bundleID;
@@ -874,7 +943,7 @@ static id LSCallObject(id target, NSString *selectorName, id argument) {
         [self.buttonHostView addSubview:self.floatingButton];
     }
     if (!self.placedButton) {
-        [self.floatingButton setCenter:[self savedButtonCenter]];
+        self.buttonCenter = [self savedButtonCenter];
         self.placedButton = YES;
     }
 }
@@ -883,32 +952,14 @@ static id LSCallObject(id target, NSString *selectorName, id argument) {
     @try {
         [self ensureButtonViews];
         BOOL ready = [self ensureOverlayWindow];
-        UIWindow *window = self.overlayWindow;
         BOOL shouldShow = gLSEnabled && gLSShowButton && !self.panelOpen && !self.capturing;
-
-        if (ready && window) {
-            if ([self.buttonHostView superview] != window) {
-                [self.buttonHostView removeFromSuperview];
-                [window addSubview:self.buttonHostView];
-            }
-            [self.buttonHostView setFrame:[window bounds]];
-            [window bringSubviewToFront:self.buttonHostView];
-            if (self.panelOpen && self.panelContainer) {
-                if ([self.panelContainer superview] != window) {
-                    [self.panelContainer removeFromSuperview];
-                    [window addSubview:self.panelContainer];
-                }
-                [self.panelContainer setFrame:[window bounds]];
-                [window bringSubviewToFront:self.panelContainer];
-            }
-        }
-        [self.buttonHostView setHidden:!shouldShow];
-
-        if (self.tickCount <= 3) {
-            LSLog(LSSTR("attach tick=%lu window=%@ ready=%d show=%d"),
-                  (unsigned long)self.tickCount,
-                  window ? NSStringFromClass([window class]) : LSSTR("nil"),
-                  ready ? 1 : 0, shouldShow ? 1 : 0);
+        if (self.buttonHostView) [self.buttonHostView setHidden:!shouldShow];
+        [self layoutOverlay];
+        if (self.tickCount <= 6) {
+            UIWindow *window = self.overlayWindow;
+            LSLog(LSSTR("attach tick=%lu ready=%d show=%d frame=%@"),
+                  (unsigned long)self.tickCount, ready ? 1 : 0, shouldShow ? 1 : 0,
+                  window ? NSStringFromCGRect([window frame]) : LSSTR("nil"));
         }
     } @catch (__unused NSException *exception) {
         LSLog(LSSTR("attach exception"));
@@ -916,8 +967,7 @@ static id LSCallObject(id target, NSString *selectorName, id argument) {
 }
 
 - (CGRect)buttonBounds {
-    if (self.buttonHostView) return [self.buttonHostView bounds];
-    return [[UIScreen mainScreen] bounds];
+    return [self screenBounds];
 }
 
 - (CGPoint)savedButtonCenter {
@@ -939,8 +989,8 @@ static id LSCallObject(id target, NSString *selectorName, id argument) {
 - (void)saveButtonCenter {
     LSEnsureDataDirectory();
     NSDictionary *saved = [NSDictionary dictionaryWithObjectsAndKeys:
-        [NSNumber numberWithDouble:[self.floatingButton center].x], LSSTR("x"),
-        [NSNumber numberWithDouble:[self.floatingButton center].y], LSSTR("y"), nil];
+        [NSNumber numberWithDouble:self.buttonCenter.x], LSSTR("x"),
+        [NSNumber numberWithDouble:self.buttonCenter.y], LSSTR("y"), nil];
     [saved writeToFile:[LSDataDirectory() stringByAppendingPathComponent:LSSTR("button.plist")]
             atomically:YES];
 }
@@ -951,23 +1001,25 @@ static id LSCallObject(id target, NSString *selectorName, id argument) {
 
 - (void)buttonPanned:(UIPanGestureRecognizer *)pan {
     @try {
-        CGPoint translation = [pan translationInView:self.buttonHostView];
-        CGPoint center = [self.floatingButton center];
+        if (self.panelOpen || !self.overlayWindow) return;
+        CGPoint translation = [pan translationInView:self.overlayWindow];
+        [pan setTranslation:CGPointZero inView:self.overlayWindow];
+        CGRect screen = [self screenBounds];
+        CGFloat side = 58.0;
+        CGPoint center = self.buttonCenter;
         center.x += translation.x;
         center.y += translation.y;
-        CGRect bounds = [self buttonBounds];
-        center.x = MIN(MAX(center.x, 28.0), CGRectGetWidth(bounds) - 28.0);
-        center.y = MIN(MAX(center.y, 70.0), CGRectGetHeight(bounds) - 50.0);
-        [self.floatingButton setCenter:center];
-        [pan setTranslation:CGPointZero inView:self.buttonHostView];
-        if ([pan state] == UIGestureRecognizerStateEnded ||
-            [pan state] == UIGestureRecognizerStateCancelled) {
-            CGFloat targetX = center.x < CGRectGetWidth(bounds) / 2.0
-                ? 34.0 : CGRectGetWidth(bounds) - 34.0;
-            center.x = targetX;
-            [self.floatingButton setCenter:center];
-            [self saveButtonCenter];
+        center.x = MIN(MAX(center.x, side / 2.0), CGRectGetWidth(screen) - side / 2.0);
+        center.y = MIN(MAX(center.y, side / 2.0 + 10.0), CGRectGetHeight(screen) - side / 2.0);
+        BOOL ended = ([pan state] == UIGestureRecognizerStateEnded ||
+                      [pan state] == UIGestureRecognizerStateCancelled);
+        if (ended) {
+            center.x = center.x < CGRectGetWidth(screen) / 2.0
+                ? 34.0 : CGRectGetWidth(screen) - 34.0;
         }
+        self.buttonCenter = center;
+        [self layoutOverlay];
+        if (ended) [self saveButtonCenter];
     } @catch (__unused NSException *exception) {
     }
 }
@@ -996,8 +1048,9 @@ static NSString *LSRelativeTime(NSTimeInterval timestamp) {
         self.panelOpen = YES;
 
         [self ensureOverlayWindow];
+        [self layoutOverlay];
         UIWindow *host = self.overlayWindow;
-        CGRect bounds = host ? [host bounds] : [[UIScreen mainScreen] bounds];
+        CGRect bounds = host ? [host bounds] : [self screenBounds];
 
         UIView *container = [[UIView alloc] initWithFrame:bounds];
         [container setBackgroundColor:[UIColor colorWithWhite:0 alpha:0.45]];
@@ -1065,9 +1118,9 @@ static NSString *LSRelativeTime(NSTimeInterval timestamp) {
         [self rebuildPanelGrid];
 
         if (host) {
-            [container setFrame:[host bounds]];
             [host addSubview:container];
-            [host bringSubviewToFront:container];
+            [container setFrame:[host bounds]];
+            [self layoutOverlay];
         }
         [self.buttonHostView setHidden:YES];
         LSLog(LSSTR("panel open, entries=%lu host=%@"),
@@ -1236,6 +1289,7 @@ static NSString *LSRelativeTime(NSTimeInterval timestamp) {
         self.panelEmptyLabel = nil;
         self.panelEntries = [NSArray array];
         [self applyPreferences];
+        [self layoutOverlay];
     } @catch (__unused NSException *exception) {
         self.panelOpen = NO;
     }
