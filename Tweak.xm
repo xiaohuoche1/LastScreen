@@ -639,6 +639,7 @@ static UIImage *LSCaptureScreen(void) {
         if (CGRectGetWidth(screen) < 1.0) return;
         UIViewController *root = [window rootViewController];
         if (self.panelOpen && self.panelContainer) {
+            [window setWindowLevel:2000.0];
             [window setFrame:screen];
             if (root) [[root view] setFrame:screen];
             if ([self.panelContainer superview] != window) {
@@ -652,6 +653,7 @@ static UIImage *LSCaptureScreen(void) {
         if (self.panelContainer && [self.panelContainer superview]) {
             [self.panelContainer removeFromSuperview];
         }
+        if ([window windowLevel] > 200.0) [window setWindowLevel:100.0];
         CGFloat side = 58.0;
         CGPoint center = self.buttonCenter;
         center.x = MIN(MAX(center.x, side / 2.0), CGRectGetWidth(screen) - side / 2.0);
@@ -987,6 +989,7 @@ static id LSCallObject(id target, NSString *selectorName, id argument) {
         CGPoint translation = [pan translationInView:self.overlayWindow];
         [pan setTranslation:CGPointZero inView:self.overlayWindow];
         CGRect screen = [self screenBounds];
+        if ([window windowLevel] > 200.0) [window setWindowLevel:100.0];
         CGFloat side = 58.0;
         CGPoint center = self.buttonCenter;
         center.x += translation.x;
@@ -1030,9 +1033,9 @@ static NSString *LSRelativeTime(NSTimeInterval timestamp) {
         self.panelOpen = YES;
 
         [self ensureOverlayWindow];
-        [self layoutOverlay];
         UIWindow *host = self.overlayWindow;
-        CGRect bounds = host ? [host bounds] : [self screenBounds];
+        CGRect bounds = [self screenBounds];
+        if (host) [host setFrame:bounds];
 
         UIView *container = [[UIView alloc] initWithFrame:bounds];
         [container setBackgroundColor:[UIColor colorWithWhite:0 alpha:0.45]];
