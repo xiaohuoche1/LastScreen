@@ -45,6 +45,7 @@ static NSSet *gLSExcluded = nil;
 
 static void LSEnsureDataDirectory(void);
 static NSString *LSSafeFileName(NSString *bundleID);
+static dispatch_queue_t LSCaptureQueue(void);
 static void LSCaptureWorker(void *context);
 static void LSApplyCaptureResult(void *context);
 static void LSForceCaptureOff(void);
