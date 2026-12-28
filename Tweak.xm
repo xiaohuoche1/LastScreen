@@ -1,4 +1,4 @@
-// 回到刚才（LastScreen）0.1.9
+// 回到刚才（LastScreen）0.1.10
 //
 // 这一版的原则：宁可什么都不显示，也不能把 SpringBoard 带走。
 //  - 不用 block（全部 dispatch_*_f / target-action / NSTimer）
@@ -28,7 +28,7 @@ static NSString *LSDataDirectory(void) {
     return LSSTR("/var/mobile/Library/LastScreen");
 }
 static NSString *LSVersionString(void) {
-    return LSSTR("0.1.9");
+    return LSSTR("0.1.10");
 }
 static NSString *LSProbeLogPath(void) {
     return LSSTR("/var/mobile/lastscreen-inject.log");
@@ -1044,10 +1044,10 @@ static NSString *LSRelativeTime(NSTimeInterval timestamp) {
 
         CGFloat screenW = CGRectGetWidth(bounds);
         CGFloat screenH = CGRectGetHeight(bounds);
-        CGFloat cardW = screenW * 0.84;
-        if (cardW > 344.0) cardW = 344.0;
-        CGFloat cardH = screenH * 0.54;
-        if (cardH > 480.0) cardH = 480.0;
+        CGFloat cardW = screenW * 0.76;
+        if (cardW > 300.0) cardW = 300.0;
+        CGFloat cardH = screenH * 0.40;
+        if (cardH > 380.0) cardH = 380.0;
         UIView *card = [[UIView alloc] initWithFrame:CGRectMake(
             (screenW - cardW) / 2.0, (screenH - cardH) / 2.0, cardW, cardH)];
         [card setBackgroundColor:[UIColor systemBackgroundColor]];
