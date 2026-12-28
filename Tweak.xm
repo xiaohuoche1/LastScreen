@@ -1,4 +1,4 @@
-// 回到刚才（LastScreen）0.1.10
+// 回到刚才（LastScreen）0.1.11
 //
 // 这一版的原则：宁可什么都不显示，也不能把 SpringBoard 带走。
 //  - 不用 block（全部 dispatch_*_f / target-action / NSTimer）
@@ -28,7 +28,7 @@ static NSString *LSDataDirectory(void) {
     return LSSTR("/var/mobile/Library/LastScreen");
 }
 static NSString *LSVersionString(void) {
-    return LSSTR("0.1.10");
+    return LSSTR("0.1.11");
 }
 static NSString *LSProbeLogPath(void) {
     return LSSTR("/var/mobile/lastscreen-inject.log");
@@ -441,6 +441,7 @@ static UIImage *LSCaptureScreen(void) {
 - (void)entryLongPressed:(UILongPressGestureRecognizer *)gesture;
 - (void)clearAllTapped;
 - (void)closePanel;
+- (void)hidePanelFast;
 - (void)openAppPending;
 @end
 
@@ -1046,10 +1047,10 @@ static NSString *LSRelativeTime(NSTimeInterval timestamp) {
 
         CGFloat screenW = CGRectGetWidth(bounds);
         CGFloat screenH = CGRectGetHeight(bounds);
-        CGFloat cardW = screenW * 0.76;
-        if (cardW > 300.0) cardW = 300.0;
-        CGFloat cardH = screenH * 0.40;
-        if (cardH > 380.0) cardH = 380.0;
+        CGFloat cardW = screenW * 0.92;
+        if (cardW > 406.0) cardW = 406.0;
+        CGFloat cardH = screenH * 0.68;
+        if (cardH > 620.0) cardH = 620.0;
         UIView *card = [[UIView alloc] initWithFrame:CGRectMake(
             (screenW - cardW) / 2.0, (screenH - cardH) / 2.0, cardW, cardH)];
         [card setBackgroundColor:[UIColor systemBackgroundColor]];
@@ -1144,18 +1145,23 @@ static NSString *LSRelativeTime(NSTimeInterval timestamp) {
         [self.panelEmptyLabel setHidden:[self.panelEntries count] > 0];
 
         CGFloat width = CGRectGetWidth([self.panelScrollView bounds]);
-        if (width < 1.0) width = CGRectGetWidth([[UIScreen mainScreen] bounds]) - 64.0;
-        CGFloat padding = 16.0;
-        CGFloat spacing = 14.0;
-        CGFloat cellWidth = (width - padding * 2.0 - spacing) / 2.0;
-        CGFloat imageHeight = cellWidth * 1.55;
-        CGFloat cellHeight = imageHeight + 44.0;
+        if (width < 1.0) width = CGRectGetWidth([self screenBounds]) - 64.0;
+        CGFloat padding = 14.0;
+        CGFloat spacing = 10.0;
+        CGFloat columns = 3.0;
+        CGFloat cellWidth = (width - padding * 2.0 - spacing * (columns - 1.0)) / columns;
+        CGFloat imageHeight = cellWidth * 1.45;
+        CGFloat cellHeight = imageHeight + 38.0;
+        NSUInteger total = [self.panelEntries count];
 
-        for (i = 0; i < [self.panelEntries count]; i++) {
+        for (i = 0; i < total; i++) {
             NSDictionary *entry = [self.panelEntries objectAtIndex:i];
-            NSUInteger column = i % 2;
-            NSUInteger row = i / 2;
-            CGFloat x = padding + column * (cellWidth + spacing);
+            NSUInteger row = i / 3;
+            NSUInteger column = i % 3;
+            NSUInteger inRow = total - row * 3;
+            if (inRow > 3) inRow = 3;
+            CGFloat rowWidth = inRow * cellWidth + (inRow - 1) * spacing;
+            CGFloat x = (width - rowWidth) / 2.0 + column * (cellWidth + spacing);
             CGFloat y = padding + row * (cellHeight + spacing);
 
             UIView *cell = [[UIView alloc] initWithFrame:CGRectMake(x, y, cellWidth, cellHeight)];
@@ -1165,7 +1171,7 @@ static NSString *LSRelativeTime(NSTimeInterval timestamp) {
                 CGRectMake(0, 0, cellWidth, imageHeight)];
             [imageView setContentMode:UIViewContentModeScaleAspectFill];
             [imageView setClipsToBounds:YES];
-            [[imageView layer] setCornerRadius:14.0];
+            [[imageView layer] setCornerRadius:10.0];
             [imageView setBackgroundColor:[UIColor secondarySystemBackgroundColor]];
             NSString *path = [LSDataDirectory()
                 stringByAppendingPathComponent:[entry objectForKey:LSSTR("file")]];
@@ -1180,18 +1186,18 @@ static NSString *LSRelativeTime(NSTimeInterval timestamp) {
             [cell addSubview:tap];
 
             UILabel *name = [[UILabel alloc] initWithFrame:
-                CGRectMake(2, imageHeight + 6, cellWidth - 4, 18)];
+                CGRectMake(2, imageHeight + 4, cellWidth - 4, 16)];
             id entryName = [entry objectForKey:LSSTR("name")];
             [name setText:[entryName isKindOfClass:[NSString class]] ? entryName : [entry objectForKey:LSSTR("bundleID")]];
-            [name setFont:[UIFont boldSystemFontOfSize:13]];
+            [name setFont:[UIFont boldSystemFontOfSize:11.5]];
             [name setTextColor:[UIColor labelColor]];
             [name setLineBreakMode:NSLineBreakByTruncatingTail];
             [cell addSubview:name];
 
             UILabel *time = [[UILabel alloc] initWithFrame:
-                CGRectMake(2, imageHeight + 24, cellWidth - 4, 16)];
+                CGRectMake(2, imageHeight + 20, cellWidth - 4, 14)];
             [time setText:LSRelativeTime([[entry objectForKey:LSSTR("timestamp")] doubleValue])];
-            [time setFont:[UIFont systemFontOfSize:11]];
+            [time setFont:[UIFont systemFontOfSize:9.5]];
             [time setTextColor:[UIColor secondaryLabelColor]];
             [cell addSubview:time];
 
@@ -1202,7 +1208,7 @@ static NSString *LSRelativeTime(NSTimeInterval timestamp) {
             [self.panelGridView addSubview:cell];
         }
 
-        NSUInteger rows = ([self.panelEntries count] + 1) / 2;
+        NSUInteger rows = (total + 2) / 3;
         CGFloat contentHeight = padding * 2.0 +
             (rows ? rows * cellHeight + (rows - 1) * spacing : 0);
         [self.panelGridView setFrame:CGRectMake(0, 0, width, contentHeight)];
@@ -1219,8 +1225,8 @@ static NSString *LSRelativeTime(NSTimeInterval timestamp) {
         NSString *bundleID = [[self.panelEntries objectAtIndex:(NSUInteger)index]
                               objectForKey:LSSTR("bundleID")];
         self.pendingBundleID = bundleID;
-        [self closePanel];
-        [self openAppPending];
+        [self hidePanelFast];
+        [self performSelector:@selector(openAppPending) withObject:nil afterDelay:0.01];
     } @catch (__unused NSException *exception) {
     }
 }
@@ -1260,6 +1266,23 @@ static NSString *LSRelativeTime(NSTimeInterval timestamp) {
         [self saveEntries];
         [self rebuildPanelGrid];
     } @catch (__unused NSException *exception) {
+    }
+}
+
+- (void)hidePanelFast {
+    @try {
+        self.panelOpen = NO;
+        self.capturing = NO;
+        [self.panelContainer removeFromSuperview];
+        self.panelContainer = nil;
+        self.panelScrollView = nil;
+        self.panelGridView = nil;
+        self.panelEmptyLabel = nil;
+        self.panelEntries = [NSArray array];
+        if (self.overlayWindow) [self.overlayWindow setWindowLevel:100.0];
+        [self layoutOverlay];
+    } @catch (__unused NSException *exception) {
+        self.panelOpen = NO;
     }
 }
 
