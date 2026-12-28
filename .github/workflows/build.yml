@@ -38,7 +38,13 @@ jobs:
         run: xcodebuild -version
 
       - name: Install ldid
-        run: brew install ldid
+        run: |
+          set +e
+          brew install ldid && exit 0
+          brew unlink openssl@1.1
+          brew link --overwrite openssl@3
+          brew install ldid
+          command -v ldid
 
       - name: Install roothide/theos
         run: |
