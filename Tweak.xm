@@ -1,4 +1,4 @@
-// 回到刚才（LastScreen）0.1.11
+// 回到刚才（LastScreen）0.1.12
 //
 // 这一版的原则：宁可什么都不显示，也不能把 SpringBoard 带走。
 //  - 不用 block（全部 dispatch_*_f / target-action / NSTimer）
@@ -28,7 +28,7 @@ static NSString *LSDataDirectory(void) {
     return LSSTR("/var/mobile/Library/LastScreen");
 }
 static NSString *LSVersionString(void) {
-    return LSSTR("0.1.11");
+    return LSSTR("0.1.12");
 }
 static NSString *LSProbeLogPath(void) {
     return LSSTR("/var/mobile/lastscreen-inject.log");
@@ -443,6 +443,7 @@ static UIImage *LSCaptureScreen(void) {
 - (void)closePanel;
 - (void)hidePanelFast;
 - (void)openAppPending;
+- (void)restartTimer;
 @end
 
 @implementation LSManager
@@ -1095,7 +1096,9 @@ static NSString *LSRelativeTime(NSTimeInterval timestamp) {
         self.panelGridView = grid;
 
         UILabel *empty = [[UILabel alloc] initWithFrame:CGRectMake(24, 60, cardWidth - 48, 80)];
-        [empty setText:LSSTR("还没有记录。\n打开任意 App 用几秒，再回来点这里。")];
+        [empty setText:gLSCaptureEnabled
+            ? LSSTR("还没有记录。\n打开任意 App 用几秒，再回来点这里。")
+            : LSSTR("自动截屏现在是关着的，所以没有记录。\n设置 → 回到刚才 → 排障 → 打开「自动截屏」")];
         [empty setNumberOfLines:0];
         [empty setTextAlignment:NSTextAlignmentCenter];
         [empty setTextColor:[UIColor secondaryLabelColor]];
@@ -1236,11 +1239,27 @@ static NSString *LSRelativeTime(NSTimeInterval timestamp) {
     self.pendingBundleID = nil;
     if (![bundleID length]) return;
     @try {
+        [self.timer invalidate];
+        self.timer = nil;
+        if (self.overlayWindow) {
+            [self.overlayWindow setWindowLevel:100.0];
+            [self.overlayWindow setHidden:YES];
+        }
+        LSLog(LSSTR("open start %@"), bundleID);
         Class workspaceClass = NSClassFromString(LSSTR("LSApplicationWorkspace"));
         id workspace = LSCallObject(workspaceClass, LSSTR("defaultWorkspace"), nil);
         LSCallObject(workspace, LSSTR("openApplicationWithBundleID:"), bundleID);
+        LSLog(LSSTR("open dispatched %@"), bundleID);
+        [self performSelector:@selector(restartTimer) withObject:nil afterDelay:3.0];
     } @catch (__unused NSException *exception) {
+        LSLog(LSSTR("open exception %@"), bundleID);
     }
+}
+
+- (void)restartTimer {
+    if (self.timer) return;
+    self.overlayWindow = nil;
+    [self start];
 }
 
 - (void)entryLongPressed:(UILongPressGestureRecognizer *)gesture {
